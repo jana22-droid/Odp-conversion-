@@ -1,0 +1,18 @@
+conversion_ppt.py 1.0 report
+Source : /home/apogean/sharan/code/STUDENT SEMINAR.odp
+Time   : 2026-12-12 10:22:13
+
+✔ Scan      61 slides, 375 elements found in the ODP
+✔ Export    LibreOffice export done (LibreOffice 7.3.7.2 30(Build:2))
+✔ Fonts     embedded so Windows shows them exactly: Abyssinica SIL (regular); DejaVu Serif (regular, bold)  (+1.0 MB)
+✔ Paragraphs restored space above/below and indents in 83 paragraph(s) that LibreOffice's PPTX export leaves out
+✔ Text      line spacing matched to Impress in 339 paragraph(s), 29 paragraph gap(s) and the first-line position of 296 text box(es)
+             (PowerPoint spaces lines differently; without this, text blocks grow taller and wrap or shrink)
+• Text      some boxes have no top margin to absorb the first-line offset (up to 0.91 mm left)
+✔ Text boxes 11 auto-growing text box(es) will keep growing while you type, as in Impress
+✖ CHECK 1   content  61/61 slides, 296/296 text blocks, 296/296 paragraph spacing+indent sets, 45/45 pictures, 19 table(s), 466/564 cells, 0/0 animation effects
+✖ CHECK 1   slide 50: table '' cells differ (107 vs 108 filled cells)
+✔ CHECK 2   geometry 375/375 elements within 0.1 mm of the ODP (largest deviation 0.01 mm)
+✖ Error     list index out of range
+
+Summary: 7 ok, 0 warnings, 3 problems

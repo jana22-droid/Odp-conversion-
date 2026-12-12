@@ -1,0 +1,4207 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+conversion_ppt.py -- ODP -> PPTX converter that keeps the layout, and proves it.
+
+Why plain "Save as PPTX" drifts (all measured with LibreOffice's own renderer):
+  * Line height.  Impress spaces lines by each font's own ascent+descent
+    (Liberation Sans 1.12 x size, DejaVu 1.16, Carlito 1.22 ...); PowerPoint
+    spaces every line at 1.20 x size.  Multi-line text grows or shrinks, then
+    overflows, auto-shrinks or pushes the layout around.
+  * Paragraph gaps.  Impress uses the larger of "space below"/"space above",
+    PowerPoint adds the two together.
+  * LibreOffice's PPTX export silently drops space above/below and all indents
+    of plain left-aligned paragraphs.
+  * Linux fonts (DejaVu, Noto, Fira, Ubuntu ...) do not exist on Windows.
+  * Equations are written without a size (PowerPoint draws them at 18 pt) and
+    LibreOffice cannot read them back; charts get no data sheet ("Edit Data"
+    fails in PowerPoint); auto-growing text boxes become fixed boxes.
+
+What this script does for every .odp (or .fodp) file:
+  1. scans each slide element of the ODP (position, size, rotation, text,
+     paragraphs, pictures, tables, chart values, equations, notes, animations);
+  2. converts with LibreOffice itself (headless, private profile, so an open
+     LibreOffice window cannot interfere);
+  3. repairs the PPTX: per-paragraph line-spacing compensation, paragraph gaps,
+     restored indents/spacing, embedded fonts (metric-identical Windows twins for
+     Liberation/Carlito/Caladea), real-size editable equations with a picture
+     for LibreOffice, chart data sheets, linked pictures embedded, auto-growing
+     boxes kept, and any element that moved is put back;
+  4. checks the written PPTX three independent ways and writes a report:
+       CHECK 1 content  - slides, every text block, paragraph spacing/indents,
+                          pictures, table cells, chart data points, equations,
+                          speaker notes, animation effects, hidden slides
+       CHECK 2 geometry - position / size / rotation of every element (0.1 mm)
+       CHECK 3 visual   - ODP and PPTX rendered by LibreOffice and compared
+                          pixel by pixel (shifts above ~0.5 mm are reported)
+
+Usage
+  python3 conversion_ppt.py                    asks for a file or folder path
+  python3 conversion_ppt.py talk.odp           one file
+  python3 conversion_ppt.py ~/Talks            every .odp in the folder
+  python3 conversion_ppt.py ~/Talks -r         ... including sub-folders
+  python3 conversion_ppt.py talk.odp -o /media/$USER/PENDRIVE
+
+Options
+  -o DIR / --outdir DIR   write the .pptx files to DIR (default: next to each .odp)
+  -y / --yes              overwrite existing .pptx files without asking
+  -r / --recursive        search sub-folders too
+  --no-visual-check       skip CHECK 3 (faster)
+  --no-font-embedding     do not embed fonts (smaller file)
+  --keep-temp             keep the working folder (for debugging)
+
+The .odp is never modified.  Each .pptx gets a <name>_conversion_report.txt.
+Needs Python 3.8+ and LibreOffice.  Uses fontconfig (fc-list, fc-match) to find
+fonts and poppler-utils (pdftoppm) for CHECK 3 and equation pictures; both are
+standard on Linux desktops.  Optional: numpy (faster CHECK 3) and fonttools
+(lets .otf/CFF fonts be embedded): pip install numpy fonttools
+Nothing outside the Python standard library is required.
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import glob
+import io
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+from xml.sax.saxutils import escape as xml_escape
+
+__version__ = "1.9"
+
+# --------------------------------------------------------------------------- #
+#  Constants
+# --------------------------------------------------------------------------- #
+NS = {
+    "office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+    "style": "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
+    "text": "urn:oasis:names:tc:opendocument:xmlns:text:1.0",
+    "table": "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
+    "draw": "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
+    "fo": "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",
+    "xlink": "http://www.w3.org/1999/xlink",
+    "svg": "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0",
+    "presentation": "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0",
+    "anim": "urn:oasis:names:tc:opendocument:xmlns:animation:1.0",
+    "smil": "urn:oasis:names:tc:opendocument:xmlns:smil-compatible:1.0",
+    "dr3d": "urn:oasis:names:tc:opendocument:xmlns:dr3d:1.0",
+    "chart": "urn:oasis:names:tc:opendocument:xmlns:chart:1.0",
+    "config": "urn:oasis:names:tc:opendocument:xmlns:config:1.0",
+    "manifest": "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0",
+    "math": "http://www.w3.org/1998/Math/MathML",
+    # OOXML
+    "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "mc": "http://schemas.openxmlformats.org/markup-compatibility/2006",
+    "a14": "http://schemas.microsoft.com/office/drawing/2010/main",
+    "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "pr": "http://schemas.openxmlformats.org/package/2006/relationships",
+    "ct": "http://schemas.openxmlformats.org/package/2006/content-types",
+}
+REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+REL_FONT = REL + "font"
+REL_PACKAGE = REL + "package"
+REL_IMAGE = REL + "image"
+CT_FONTDATA = "application/x-fontdata"
+CT_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+IMAGE_CT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+            "bmp": "image/bmp", "tif": "image/tiff", "tiff": "image/tiff", "svg": "image/svg+xml",
+            "emf": "image/x-emf", "wmf": "image/x-wmf", "webp": "image/webp"}
+
+CLSID_MATH = "078b7aba-54fc-457f-8551-6147e776a997"
+CLSID_CHART = "12dcae26-281f-416f-a234-c3086127382e"
+
+GEOM_TOLERANCE_EMU = 3600          # 0.1 mm
+GEOM_FIX_MAX_EMU = 360000 * 5      # never "fix" by more than 5 cm (would mean a mis-pairing)
+VISUAL_DPI = 50
+VISUAL_PIXEL_THRESHOLD = 48        # 0..255 difference that counts as "changed"
+VISUAL_SLIDE_LIMIT_PCT = 0.3       # % of pixels (beyond a 1-pixel shift) above which a slide is flagged
+
+# Linux fonts whose character widths are identical to a Windows font.
+METRIC_TWINS = {
+    "liberation sans": "Arial", "liberation sans narrow": "Arial Narrow",
+    "liberation serif": "Times New Roman", "liberation mono": "Courier New",
+    "arimo": "Arial", "tinos": "Times New Roman", "cousine": "Courier New",
+    "carlito": "Calibri", "caladea": "Cambria", "gelasio": "Georgia",
+    "albany": "Arial", "albany amt": "Arial", "thorndale": "Times New Roman",
+    "thorndale amt": "Times New Roman", "cumberland": "Courier New", "cumberland amt": "Courier New",
+}
+# Bullet / symbol fonts (LibreOffice maps OpenSymbol bullets onto these on export).
+SYMBOL_FONTS = {"symbol", "wingdings", "wingdings 2", "wingdings 3", "webdings", "marlett", "mt extra",
+                "opensymbol", "starsymbol"}
+# Fonts present on a standard Windows 10/11 + Microsoft Office PC.
+WINDOWS_FONTS = {f.lower() for f in """
+Arial|Arial Black|Arial Narrow|Arial Rounded MT Bold|Bahnschrift|Book Antiqua|Bookman Old Style|
+Calibri|Calibri Light|Cambria|Cambria Math|Candara|Candara Light|Century|Century Gothic|Comic Sans MS|
+Consolas|Constantia|Corbel|Corbel Light|Courier New|Ebrima|Franklin Gothic Book|Franklin Gothic Medium|
+Gabriola|Gadugi|Garamond|Georgia|Gill Sans MT|HoloLens MDL2 Assets|Impact|Ink Free|Javanese Text|
+Leelawadee UI|Lucida Bright|Lucida Console|Lucida Sans|Lucida Sans Typewriter|Lucida Sans Unicode|
+Malgun Gothic|Marlett|Microsoft Himalaya|Microsoft JhengHei|Microsoft New Tai Lue|Microsoft PhagsPa|
+Microsoft Sans Serif|Microsoft Tai Le|Microsoft YaHei|Microsoft Yi Baiti|MingLiU-ExtB|Mongolian Baiti|
+Monotype Corsiva|MS Gothic|MS Mincho|MS PGothic|MS UI Gothic|MV Boli|Myanmar Text|Nirmala UI|
+Palatino Linotype|Rockwell|Segoe Fluent Icons|Segoe MDL2 Assets|Segoe Print|Segoe Script|Segoe UI|
+Segoe UI Black|Segoe UI Emoji|Segoe UI Historic|Segoe UI Light|Segoe UI Semibold|Segoe UI Semilight|
+Segoe UI Symbol|SimSun|SimSun-ExtB|Sitka Banner|Sitka Display|Sitka Heading|Sitka Small|Sitka Subheading|
+Sitka Text|Sylfaen|Symbol|Tahoma|Times New Roman|Trebuchet MS|Tw Cen MT|Verdana|Webdings|Wingdings|
+Wingdings 2|Wingdings 3|Yu Gothic|Yu Gothic UI|Aptos|Aptos Display|Aptos Narrow|Aptos Mono|Aptos Serif|
+Agency FB|Bodoni MT|Britannic Bold|Brush Script MT|Calisto MT|Castellar|Centaur|Cooper Black|
+Copperplate Gothic Bold|Copperplate Gothic Light|Edwardian Script ITC|Elephant|Felix Titling|Footlight MT Light|
+Gill Sans MT Condensed|Goudy Old Style|Haettenschweiler|High Tower Text|Lucida Calligraphy|Lucida Fax|
+Lucida Handwriting|Maiandra GD|MS Reference Sans Serif|MS Reference Specialty|Perpetua|Rockwell Condensed|
+Tw Cen MT Condensed|Wide Latin""".replace("\n", "").split("|") if f.strip()}
+
+# --------------------------------------------------------------------------- #
+#  Small helpers
+# --------------------------------------------------------------------------- #
+def q(prefix: str, tag: str) -> str:
+    return "{%s}%s" % (NS[prefix], tag)
+
+
+def local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def ga(el, prefix: str, name: str, default=None):
+    return el.get(q(prefix, name), default)
+
+
+_UNICODE_OK = True
+try:
+    "✔⚠✖".encode(sys.stdout.encoding or "ascii")
+except Exception:
+    _UNICODE_OK = False
+SYM = {"ok": "✔" if _UNICODE_OK else "OK", "warn": "⚠" if _UNICODE_OK else "!!",
+       "fail": "✖" if _UNICODE_OK else "XX", "info": "•" if _UNICODE_OK else "-"}
+_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+_COL = {"ok": "\033[32m", "warn": "\033[33m", "fail": "\033[31m", "info": "\033[36m"}
+
+
+class Report:
+    """Collects findings for one file; prints them live and saves them as text."""
+
+    def __init__(self, src: str):
+        self.src = src
+        self.lines: list[tuple[str, str, str]] = []
+
+    def add(self, level: str, topic: str, msg: str, quiet: bool = False):
+        self.lines.append((level, topic, msg))
+        if not quiet:
+            sym = SYM[level]
+            if _COLOR:
+                sym = _COL[level] + sym + "\033[0m"
+            first, *rest = msg.split("\n")
+            print("   %s %-9s %s" % (sym, topic, first))
+            for r in rest:
+                print("     %-9s %s" % ("", r))
+
+    def count(self, level: str) -> int:
+        return sum(1 for l, _, _ in self.lines if l == level)
+
+    def text(self) -> str:
+        out = ["conversion_ppt.py %s report" % __version__, "Source : %s" % self.src,
+               "Time   : %s" % time.strftime("%Y-%m-%d %H:%M:%S"), ""]
+        for level, topic, msg in self.lines:
+            out.append("%s %-9s %s" % (SYM[level], topic, msg.replace("\n", "\n" + " " * 13)))
+        out.append("")
+        out.append("Summary: %d ok, %d warnings, %d problems" %
+                   (self.count("ok"), self.count("warn"), self.count("fail")))
+        return "\n".join(out) + "\n"
+
+
+def run(cmd, timeout=300, **kw):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kw)
+
+
+def mm(emu: float) -> str:
+    return "%.2f mm" % (emu / 36000.0)
+
+
+# --------------------------------------------------------------------------- #
+#  LibreOffice
+# --------------------------------------------------------------------------- #
+def find_soffice() -> list | None:
+    env = os.environ.get("CONVERSION_PPT_SOFFICE")
+    if env and shutil.which(env):
+        return [shutil.which(env)]
+    for name in ("soffice", "libreoffice"):
+        p = shutil.which(name)
+        if p:
+            return [p]
+    cands = ["/usr/bin/soffice", "/usr/lib/libreoffice/program/soffice",
+             "/usr/lib64/libreoffice/program/soffice", "/snap/bin/libreoffice",
+             "/Applications/LibreOffice.app/Contents/MacOS/soffice"]
+    cands += sorted(glob.glob("/opt/libreoffice*/program/soffice"), reverse=True)
+    for c in cands:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return [c]
+    if shutil.which("flatpak"):
+        r = run(["flatpak", "info", "org.libreoffice.LibreOffice"], timeout=30)
+        if r.returncode == 0:
+            return ["flatpak", "run", "--command=soffice", "org.libreoffice.LibreOffice"]
+    return None
+
+
+class LibreOffice:
+    def __init__(self, cmd: list, workdir: str):
+        self.cmd = cmd
+        self.profile = os.path.join(workdir, "lo_profile")
+        os.makedirs(self.profile, exist_ok=True)
+        self.version = ""
+        try:
+            r = run(cmd + ["--version"], timeout=60)
+            self.version = r.stdout.decode("utf-8", "replace").strip().splitlines()[0]
+        except Exception:
+            pass
+
+    def convert(self, src: str, fmt: str, outdir: str, timeout=600) -> str:
+        """Run soffice --convert-to; return the produced file path."""
+        os.makedirs(outdir, exist_ok=True)
+        url = "file://" + urllib.parse.quote(os.path.abspath(self.profile))
+        cmd = self.cmd + ["-env:UserInstallation=" + url, "--headless", "--invisible", "--norestore",
+                          "--nologo", "--nodefault", "--nolockcheck",
+                          "--convert-to", fmt, "--outdir", outdir, src]
+        ext = fmt.split(":")[0]
+        expected = os.path.join(outdir, os.path.splitext(os.path.basename(src))[0] + "." + ext)
+        if os.path.exists(expected):
+            os.remove(expected)
+        last = ""
+        for attempt in range(2):          # the very first start creates the profile; retry once
+            try:
+                r = run(cmd, timeout=timeout)
+                last = (r.stdout + r.stderr).decode("utf-8", "replace").strip()
+            except subprocess.TimeoutExpired:
+                last = "LibreOffice did not finish within %d s" % timeout
+            if os.path.exists(expected) and os.path.getsize(expected) > 0:
+                return expected
+            time.sleep(1)
+        raise RuntimeError("LibreOffice could not convert %s:\n%s" % (os.path.basename(src), last))
+
+
+# --------------------------------------------------------------------------- #
+#  ODP reading
+# --------------------------------------------------------------------------- #
+_LEN_RE = re.compile(r"\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*([a-zA-Z%]*)")
+_UNIT_EMU = {"cm": 360000.0, "mm": 36000.0, "in": 914400.0, "inch": 914400.0, "pt": 12700.0,
+             "pc": 152400.0, "px": 9525.0, "": 9525.0}
+
+
+def length_emu(v) -> float | None:
+    if v is None:
+        return None
+    m = _LEN_RE.match(v)
+    if not m or m.group(2).lower() not in _UNIT_EMU:
+        return None
+    return float(m.group(1)) * _UNIT_EMU[m.group(2).lower()]
+
+
+def parse_transform(t: str):
+    ops = re.findall(r"([a-zA-Z]+)\s*\(([^)]*)\)", t or "")
+    return [(o.lower(), [s for s in re.split(r"[\s,]+", a.strip()) if s]) for o, a in ops]
+
+
+FIELD_TAGS = {"page-number", "page-count", "date", "time", "title", "subject", "author-name",
+              "file-name", "sender-firstname", "header", "footer", "date-time", "slide-name",
+              "page-name", "initial-creator", "creation-date", "chapter"}
+
+
+def odf_para_text(p) -> str:
+    out = []
+
+    def walk(e):
+        tag = local(e.tag)
+        if e.tag.startswith("{%s}" % NS["text"]) and tag in FIELD_TAGS:
+            out.append("<F>")
+            if e.tail:
+                out.append(e.tail)
+            return
+        if tag == "s" and e.tag == q("text", "s"):
+            out.append(" " * int(ga(e, "text", "c", "1") or 1))
+        elif tag == "tab" and e.tag == q("text", "tab"):
+            out.append("\t")
+        elif tag == "line-break":
+            out.append("\n")
+        elif e.tag.startswith("{%s}" % NS["draw"]) or e.tag.startswith("{%s}" % NS["svg"]) \
+                or tag in ("note", "annotation", "bookmark-ref"):
+            if e.tail:
+                out.append(e.tail)
+            return
+        else:
+            if e is not p and e.text:
+                out.append(e.text)
+        for c in e:
+            walk(c)
+        if e is not p and e.tail:
+            out.append(e.tail)
+
+    if p.text:
+        out.append(p.text)
+    for c in p:
+        walk(c)
+    return "".join(out)
+
+
+def odf_text(el) -> str:
+    """All paragraphs of a shape (not of nested shapes), joined with newlines."""
+    paras = []
+
+    def walk(e):
+        for c in e:
+            t = local(c.tag)
+            if c.tag in (q("text", "p"), q("text", "h")):
+                paras.append(odf_para_text(c))
+            elif c.tag.startswith("{%s}" % NS["text"]) and t in ("list", "list-item", "list-header", "section"):
+                walk(c)
+            elif c.tag == q("draw", "text-box"):
+                walk(c)
+    walk(el)
+    return "\n".join(paras)
+
+
+def odf_paragraphs(el):
+    """[(text:p element, list level)] of a shape, in order (0 = not in a list)."""
+    out = []
+
+    def walk(e, level):
+        for c in e:
+            t = local(c.tag)
+            if c.tag in (q("text", "p"), q("text", "h")):
+                out.append((c, level))
+            elif c.tag == q("text", "list"):
+                walk(c, level + 1)
+            elif c.tag.startswith("{%s}" % NS["text"]) and t in ("list-item", "list-header", "section"):
+                walk(c, level)
+            elif c.tag == q("draw", "text-box"):
+                walk(c, level)
+    walk(el, 0)
+    return out
+
+
+PARA_PROPS = ("margin-top", "margin-bottom", "margin-left", "margin-right", "text-indent")
+
+
+def _outline_level_style(doc, shape_el, level):
+    """Name of Impress' outline style for this level (e.g. 'Default-outline2'), or None."""
+    name = ga(shape_el, "presentation", "style-name")
+    seen = set()
+    while name and name not in seen:
+        seen.add(name)
+        m = re.match(r"^(.*-outline)(\d+)$", name)
+        if m:
+            return "%s%d" % (m.group(1), max(1, min(level, 9)))
+        st = doc.st.get(("presentation", name))
+        name = ga(st, "style", "parent-style-name") if st is not None else None
+    return None
+
+
+def odf_para_props(doc, shape_el, p_el, level=0):
+    """Resolved paragraph spacing/indents (EMU) of one paragraph, following Impress' style chain
+    (paragraph style, outline level style for placeholders, shape styles, defaults)."""
+    chain = [("paragraph", ga(p_el, "text", "style-name"))]
+    if ga(shape_el, "presentation", "class") == "outline":
+        lvl = _outline_level_style(doc, shape_el, level or 1)
+        if lvl:
+            chain.append(("presentation", lvl))
+    chain += [("presentation", ga(shape_el, "presentation", "style-name")),
+              ("paragraph", ga(shape_el, "draw", "text-style-name")),
+              ("graphic", ga(shape_el, "draw", "style-name"))]
+    res = {}
+    for prop in PARA_PROPS:
+        v = None
+        for fam, name in chain:
+            if name:
+                v = doc.style_prop(fam, name, "fo", prop, sub="paragraph-properties")
+                if v is not None:
+                    break
+        if v is None:
+            res[prop] = 0.0
+        elif "%" in v:
+            res[prop] = None
+        else:
+            res[prop] = length_emu(v) or 0.0
+    return res
+
+
+def norm_text(s: str) -> str:
+    s = s.replace("\u00a0", " ").replace("\u200b", "").replace("\r", "")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+class OdpDoc:
+    def __init__(self, path: str):
+        self.path = path
+        self.dir = os.path.dirname(os.path.abspath(path))
+        self.zip = zipfile.ZipFile(path)
+        self.names = set(self.zip.namelist())
+        self.content = ET.fromstring(self.zip.read("content.xml"))
+        self.styles = ET.fromstring(self.zip.read("styles.xml")) if "styles.xml" in self.names else None
+        self._style_index()
+
+    def read(self, name: str) -> bytes | None:
+        name = name.lstrip("./") if name.startswith("./") else name
+        try:
+            return self.zip.read(name)
+        except KeyError:
+            return None
+
+    # ---- styles ---------------------------------------------------------
+    def _style_index(self):
+        self.st = {}
+        self.defaults = {}
+        for root in (self.styles, self.content):
+            if root is None:
+                continue
+            for s in root.iter(q("style", "style")):
+                self.st[(ga(s, "style", "family"), ga(s, "style", "name"))] = s
+            for s in root.iter(q("style", "default-style")):
+                self.defaults[ga(s, "style", "family")] = s
+
+    def style_prop(self, family: str, name: str | None, prefix: str, attr: str, sub="graphic-properties"):
+        seen = set()
+        while name and (family, name) not in seen:
+            seen.add((family, name))
+            s = self.st.get((family, name))
+            if s is None:
+                break
+            for pr in s.findall(q("style", sub)):
+                v = ga(pr, prefix, attr)
+                if v is not None:
+                    return v
+            name = ga(s, "style", "parent-style-name")
+        d = self.defaults.get(family)
+        if d is not None:
+            for pr in d.findall(q("style", sub)):
+                v = ga(pr, prefix, attr)
+                if v is not None:
+                    return v
+        return None
+
+    def shape_prop(self, el, prefix: str, attr: str):
+        v = self.style_prop("graphic", ga(el, "draw", "style-name"), prefix, attr)
+        if v is None:
+            v = self.style_prop("presentation", ga(el, "presentation", "style-name"), prefix, attr)
+        return v
+
+    # ---- slides ---------------------------------------------------------
+    def pages(self):
+        body = self.content.find(q("office", "body"))
+        pres = body.find(q("office", "presentation")) if body is not None else None
+        return pres.findall(q("draw", "page")) if pres is not None else []
+
+    def slide_size(self):
+        if self.styles is None:
+            return None
+        masters = {ga(m, "style", "name"): m for m in self.styles.iter(q("style", "master-page"))}
+        layouts = {ga(l, "style", "name"): l for l in self.styles.iter(q("style", "page-layout"))}
+        pages = self.pages()
+        mname = ga(pages[0], "draw", "master-page-name") if pages else None
+        m = masters.get(mname)
+        if m is None and masters:
+            m = list(masters.values())[0]
+        if m is None:
+            return None
+        pl = layouts.get(ga(m, "style", "page-layout-name"))
+        if pl is None:
+            return None
+        pp = pl.find(q("style", "page-layout-properties"))
+        if pp is None:
+            return None
+        return length_emu(ga(pp, "fo", "page-width")), length_emu(ga(pp, "fo", "page-height"))
+
+    def page_prop(self, page, prefix, attr):
+        return self.style_prop("drawing-page", ga(page, "draw", "style-name"), prefix, attr,
+                               sub="drawing-page-properties")
+
+
+# --- ODP element scan --------------------------------------------------------
+SHAPE_TAGS = {"custom-shape", "rect", "ellipse", "circle", "polygon", "polyline", "path",
+              "regular-polygon", "caption", "measure", "line", "connector", "frame", "g", "control"}
+
+
+def odp_geometry(el):
+    """(x, y, w, h, rot_deg_clockwise) in EMU, or None."""
+    tag = local(el.tag)
+    if tag in ("line", "connector", "measure"):
+        xs = [length_emu(ga(el, "svg", "x1")), length_emu(ga(el, "svg", "x2"))]
+        ys = [length_emu(ga(el, "svg", "y1")), length_emu(ga(el, "svg", "y2"))]
+        if None in xs or None in ys:
+            return None
+        if ga(el, "draw", "transform"):
+            return None
+        return (min(xs), min(ys), abs(xs[1] - xs[0]), abs(ys[1] - ys[0]), 0.0)
+    w, h = length_emu(ga(el, "svg", "width")), length_emu(ga(el, "svg", "height"))
+    if w is None or h is None:
+        return None
+    t = ga(el, "draw", "transform")
+    if t:
+        ops = parse_transform(t)
+        a, tx, ty = 0.0, 0.0, 0.0
+        for op, args in ops:
+            if op == "rotate" and len(args) == 1:
+                a += float(args[0])
+            elif op == "translate" and len(args) in (1, 2):
+                tx += length_emu(args[0]) or 0.0
+                ty += (length_emu(args[1]) or 0.0) if len(args) == 2 else 0.0
+            elif op == "skewx" and len(args) == 1 and abs(float(args[0])) < 1e-9:
+                pass
+            elif op == "scale" and all(abs(float(x) - 1) < 1e-9 for x in args):
+                pass
+            else:
+                return None
+        if any(op == "translate" for op, _ in ops) and any(op == "rotate" for op, _ in ops):
+            # rotation precedes translation in LibreOffice's output
+            if ops[0][0] != "rotate":
+                return None
+        cx = (w / 2) * math.cos(a) + (h / 2) * math.sin(a) + tx
+        cy = -(w / 2) * math.sin(a) + (h / 2) * math.cos(a) + ty
+        return (cx - w / 2, cy - h / 2, w, h, (-math.degrees(a)) % 360.0)
+    x, y = length_emu(ga(el, "svg", "x")), length_emu(ga(el, "svg", "y"))
+    if x is None or y is None:
+        return None
+    return (x, y, w, h, 0.0)
+
+
+def odp_kind(doc: OdpDoc, el):
+    tag = local(el.tag)
+    if tag == "g":
+        return "group", {}
+    if tag == "connector":
+        return "connector", {}
+    if tag in ("line", "measure"):
+        return "line", {}
+    if el.tag.startswith("{%s}" % NS["dr3d"]):
+        return "3d", {}
+    if tag == "frame":
+        for c in el:
+            ct = local(c.tag)
+            if c.tag == q("draw", "text-box"):
+                return "text", {}
+            if c.tag == q("draw", "image"):
+                return "image", {"href": ga(c, "xlink", "href", "")}
+            if c.tag == q("table", "table"):
+                return "table", {"table": c}
+            if c.tag == q("draw", "plugin"):
+                return "media", {"href": ga(c, "xlink", "href", "")}
+            if ct in ("object", "object-ole"):
+                href = ga(c, "xlink", "href", "") or ""
+                obj = href[2:] if href.startswith("./") else href
+                clsid = (ga(c, "draw", "class-id", "") or "").lower()
+                kind = "ole"
+                if clsid == CLSID_MATH or c.find(q("math", "math")) is not None:
+                    kind = "math"
+                elif clsid == CLSID_CHART:
+                    kind = "chart"
+                else:
+                    sub = doc.read(obj + "/content.xml") if obj else None
+                    if sub:
+                        if b"<office:chart" in sub or b"<chart:chart" in sub:
+                            kind = "chart"
+                        elif re.search(rb"<(?:[A-Za-z_][\w.-]*:)?math[\s>]", sub):
+                            kind = "math"
+                return kind, {"obj": obj}
+        return "frame", {}
+    return "shape", {}
+
+
+PPTX_CLASS = {"text": "sp", "shape": "sp", "line": "sp", "math": "sp", "frame": "sp",
+              "connector": "cxn", "image": "pic", "media": "pic", "table": "gf", "chart": "gf",
+              "ole": "gf", "group": "grp", "3d": "other"}
+
+
+def scan_odp(doc: OdpDoc):
+    slides = []
+    for idx, page in enumerate(doc.pages()):
+        elems = []
+
+        def walk(container, depth):
+            for el in container:
+                tag = local(el.tag)
+                if el.tag == q("draw", "a"):          # hyperlink wrapper
+                    walk(el, depth)
+                    continue
+                is_shape = (el.tag.startswith("{%s}" % NS["draw"]) and tag in SHAPE_TAGS) or \
+                    el.tag == q("dr3d", "scene")
+                if not is_shape:
+                    continue
+                kind, extra = odp_kind(doc, el)
+                rec = {"el": el, "kind": kind, "name": ga(el, "draw", "name", "") or "",
+                       "geom": odp_geometry(el) if kind != "group" else None,
+                       "pclass": ga(el, "presentation", "class"),
+                       "placeholder": ga(el, "presentation", "placeholder") == "true",
+                       "depth": depth, **extra}
+                if kind == "table":
+                    rec["cells"] = odp_table_cells(extra["table"])
+                    rec["text"] = ""
+                elif kind in ("text", "shape", "line", "connector", "frame"):
+                    rec["text"] = odf_text(el.find(q("draw", "text-box")) if kind == "text" else el)
+                else:
+                    rec["text"] = ""
+                if rec["placeholder"]:
+                    rec["text"] = ""          # empty placeholder shows only a prompt
+                elems.append(rec)
+                if kind == "group":
+                    walk(el, depth + 1)
+        walk(page, 0)
+        notes_el = page.find(q("presentation", "notes"))
+        notes = ""
+        if notes_el is not None:
+            for fr in notes_el.iter(q("draw", "frame")):
+                if ga(fr, "presentation", "class") == "notes":
+                    tb = fr.find(q("draw", "text-box"))
+                    if tb is not None:
+                        notes = odf_text(tb)
+        effects = 0
+        for par in page.iter(q("anim", "par")):
+            if ga(par, "presentation", "node-type") in ("on-click", "with-previous", "after-previous") \
+                    and ga(par, "presentation", "preset-class") not in (None, "media-call"):
+                effects += 1
+        trans = doc.page_prop(page, "smil", "type") or doc.page_prop(page, "presentation", "transition-style")
+        hidden = doc.page_prop(page, "presentation", "visibility") == "hidden" or \
+            doc.page_prop(page, "presentation", "display") == "false"
+        slides.append({"index": idx, "name": ga(page, "draw", "name", ""), "elems": elems, "notes": notes,
+                       "effects": effects, "transition": bool(trans and trans not in ("none",)),
+                       "hidden": hidden})
+    return slides
+
+
+def odp_table_cells(tbl):
+    cells = []
+    for row in tbl.iter(q("table", "table-row")):
+        for c in row:
+            if c.tag == q("table", "table-cell"):
+                cells.append(norm_text(odf_text(c)))
+            elif c.tag == q("table", "covered-table-cell"):
+                cells.append("")
+    return cells
+
+
+def odp_chart_values(doc: OdpDoc, obj: str):
+    data = doc.read(obj + "/content.xml") if obj else None
+    if not data:
+        return None
+    root = ET.fromstring(data)
+    vals = []
+    for cell in root.iter(q("table", "table-cell")):
+        if ga(cell, "office", "value-type") in ("float", "percentage", "currency"):
+            try:
+                vals.append(float(ga(cell, "office", "value")))
+            except (TypeError, ValueError):
+                pass
+    return vals
+
+
+def odp_math_scale(doc: OdpDoc, obj: str, geom) -> float:
+    """How much Impress scales the formula to fill its frame (1.0 = natural size)."""
+    data = doc.read(obj + "/settings.xml") if obj else None
+    if not data or not geom:
+        return 1.0
+    w = re.search(rb'config:name="ViewAreaWidth"[^>]*>\s*(\d+)\s*<', data)
+    h = re.search(rb'config:name="ViewAreaHeight"[^>]*>\s*(\d+)\s*<', data)
+    if not w or not h or int(w.group(1)) <= 0 or int(h.group(1)) <= 0:
+        return 1.0
+    sw = geom[2] / (int(w.group(1)) * 360.0)
+    sh = geom[3] / (int(h.group(1)) * 360.0)
+    sc = min(sw, sh)
+    return sc if 0.05 < sc < 50 else 1.0
+
+
+def odp_math_base_size(doc: OdpDoc, obj: str) -> float:
+    data = doc.read(obj + "/settings.xml") if obj else None
+    if data:
+        m = re.search(rb'config:name="BaseFontHeight"[^>]*>\s*([\d.]+)\s*<', data)
+        if m:
+            try:
+                v = float(m.group(1))
+                if 4 <= v <= 200:
+                    return v
+            except ValueError:
+                pass
+    return 12.0
+
+
+def odp_embedded_fonts(doc: OdpDoc):
+    """family -> list of font file bytes embedded in the ODP (File > Properties > Font)."""
+    out = {}
+    for root in (doc.styles, doc.content):
+        if root is None:
+            continue
+        for ff in root.iter(q("style", "font-face")):
+            fam = (ga(ff, "svg", "font-family") or ga(ff, "style", "name") or "").strip("'\" ")
+            for uri in ff.iter(q("svg", "font-face-uri")):
+                data = doc.read(ga(uri, "xlink", "href", "") or "")
+                if data:
+                    out.setdefault(fam.lower(), []).append(data)
+    return out
+
+
+# --------------------------------------------------------------------------- #
+#  PPTX package
+# --------------------------------------------------------------------------- #
+class Package:
+    """A zip package held in memory; parts are edited as text and written back."""
+
+    def __init__(self, path: str):
+        with zipfile.ZipFile(path) as z:
+            self.order = [i.filename for i in z.infolist()]
+            self.parts = {n: z.read(n) for n in self.order}
+
+    def text(self, name: str) -> str:
+        return self.parts[name].decode("utf-8")
+
+    def set_text(self, name: str, s: str):
+        self.parts[name] = s.encode("utf-8")
+
+    def add(self, name: str, data: bytes):
+        if name not in self.parts:
+            self.order.append(name)
+        self.parts[name] = data
+
+    def unique_name(self, pattern: str) -> str:
+        i = 1
+        while pattern % i in self.parts:
+            i += 1
+        return pattern % i
+
+    def rels_name(self, part: str) -> str:
+        d, b = os.path.split(part)
+        return (d + "/" if d else "") + "_rels/" + b + ".rels"
+
+    def rels(self, part: str):
+        """list of (id, type, target, mode)"""
+        rn = self.rels_name(part)
+        if rn not in self.parts:
+            return []
+        root = ET.fromstring(self.parts[rn])
+        return [(r.get("Id"), r.get("Type"), r.get("Target"), r.get("TargetMode"))
+                for r in root.findall(q("pr", "Relationship"))]
+
+    def resolve(self, part: str, target: str) -> str:
+        if target.startswith("/"):
+            return target.lstrip("/")
+        base = os.path.dirname(part)
+        return os.path.normpath(os.path.join(base, target)).replace("\\", "/")
+
+    def add_rel(self, part: str, rtype: str, target: str, mode: str | None = None) -> str:
+        rn = self.rels_name(part)
+        if rn not in self.parts:
+            self.add(rn, b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                         b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                         b'</Relationships>')
+        s = self.text(rn)
+        used = set(re.findall(r'Id="([^"]+)"', s))
+        n = 1
+        while "rId%d" % n in used:
+            n += 1
+        rid = "rId%d" % n
+        rel = '<Relationship Id="%s" Type="%s" Target="%s"%s/>' % (
+            rid, rtype, xml_escape(target, {'"': "&quot;"}),
+            ' TargetMode="%s"' % mode if mode else "")
+        s = s.replace("</Relationships>", rel + "</Relationships>", 1)
+        self.set_text(rn, s)
+        return rid
+
+    def ensure_default_ct(self, ext: str, ctype: str):
+        s = self.text("[Content_Types].xml")
+        if re.search(r'<Default[^>]*Extension="%s"' % re.escape(ext), s, re.I):
+            return
+        s = re.sub(r"(<Types[^>]*>)", r'\1<Default Extension="%s" ContentType="%s"/>' % (ext, ctype), s, count=1)
+        self.set_text("[Content_Types].xml", s)
+
+    def save(self, path: str):
+        tmp = path + ".part"
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+            order = ["[Content_Types].xml"] + [n for n in self.order if n != "[Content_Types].xml"]
+            for n in order:
+                z.writestr(zipfile.ZipInfo(n, date_time=time.localtime()[:6]), self.parts[n],
+                           compress_type=zipfile.ZIP_DEFLATED)
+        os.replace(tmp, path)
+
+    # ---- structure ------------------------------------------------------
+    def slide_parts(self):
+        pres = "ppt/presentation.xml"
+        root = ET.fromstring(self.parts[pres])
+        rels = {rid: self.resolve(pres, t) for rid, _, t, _ in self.rels(pres)}
+        lst = root.find(q("p", "sldIdLst"))
+        out = []
+        if lst is not None:
+            for sid in lst.findall(q("p", "sldId")):
+                rid = sid.get(q("r", "id"))
+                if rid in rels:
+                    out.append(rels[rid])
+        return out
+
+    def related(self, part: str, rtype_suffix: str):
+        return [self.resolve(part, t) for _, typ, t, mode in self.rels(part)
+                if typ and typ.endswith(rtype_suffix) and mode != "External"]
+
+
+# --- PPTX element scan -------------------------------------------------------
+def pptx_text(container) -> str:
+    """Text of a txBody (paragraphs joined with newlines); fields become <F>."""
+    paras = []
+    for p in container.iter(q("a", "p")):
+        out = []
+        for c in p:
+            if c.tag == q("a", "r"):
+                tt = c.find(q("a", "t"))
+                out.append(tt.text or "" if tt is not None else "")
+            elif c.tag == q("a", "fld"):
+                out.append("<F>")
+            elif c.tag == q("a", "br"):
+                out.append("\n")
+        paras.append("".join(out))
+    return "\n".join(paras)
+
+
+def _xfrm(el, tag):
+    """(off, ext, rot, chOff, chExt) of shape element el."""
+    if tag == "graphicFrame":
+        x = el.find(q("p", "xfrm"))
+    elif tag == "grpSp":
+        gp = el.find(q("p", "grpSpPr"))
+        x = gp.find(q("a", "xfrm")) if gp is not None else None
+    else:
+        sp = el.find(q("p", "spPr"))
+        x = sp.find(q("a", "xfrm")) if sp is not None else None
+    if x is None:
+        return None
+    off, ext = x.find(q("a", "off")), x.find(q("a", "ext"))
+    if off is None or ext is None:
+        return None
+    cho, che = x.find(q("a", "chOff")), x.find(q("a", "chExt"))
+    f = lambda e, k: float(e.get(k, "0"))
+    return ((f(off, "x"), f(off, "y")), (f(ext, "cx"), f(ext, "cy")),
+            float(x.get("rot", "0")) / 60000.0,
+            (f(cho, "x"), f(cho, "y")) if cho is not None else None,
+            (f(che, "cx"), f(che, "cy")) if che is not None else None)
+
+
+def scan_pptx_slide(pkg: Package, part: str):
+    root = ET.fromstring(pkg.parts[part])
+    elems = []
+    csld = root.find(q("p", "cSld"))
+    tree = csld.find(q("p", "spTree")) if csld is not None else None
+    ph_geom = placeholder_geometry(pkg, part)
+
+    def walk(container, tf, depth):
+        for child in container:
+            el = child
+            if local(el.tag) == "AlternateContent":
+                ch = el.find(q("mc", "Choice"))
+                if ch is None or len(ch) == 0:
+                    ch = el.find(q("mc", "Fallback"))
+                if ch is None or len(ch) == 0:
+                    continue
+                el = ch[0]
+            tag = local(el.tag)
+            if tag not in ("sp", "pic", "graphicFrame", "cxnSp", "grpSp"):
+                continue
+            nv = el.find(q("p", {"sp": "nvSpPr", "pic": "nvPicPr", "graphicFrame": "nvGraphicFramePr",
+                                 "cxnSp": "nvCxnSpPr", "grpSp": "nvGrpSpPr"}[tag]))
+            c = nv.find(q("p", "cNvPr")) if nv is not None else None
+            nvpr = nv.find(q("p", "nvPr")) if nv is not None else None
+            ph = nvpr.find(q("p", "ph")) if nvpr is not None else None
+            rec = {"tag": tag, "id": int(c.get("id", "0")) if c is not None else 0,
+                   "name": c.get("name", "") if c is not None else "", "part": part,
+                   "depth": depth, "el": el, "ph": ph is not None, "text": "", "math": False}
+            xf = _xfrm(el, tag)
+            if xf is None and ph is not None:
+                xf = ph_geom.get((ph.get("type", "obj"), ph.get("idx", "")))
+                xf = xf or ph_geom.get((ph.get("type", "obj"), None))
+            if xf:
+                (ox, oy), (cx, cy), rot, cho, che = xf
+                sx, sy, tx, ty = tf
+                rec["geom"] = (ox * sx + tx, oy * sy + ty, cx * sx, cy * sy, rot % 360.0)
+            else:
+                rec["geom"] = None
+            if tag == "sp":
+                rec["cls"] = "sp"
+                tb = el.find(q("p", "txBody"))
+                if tb is not None:
+                    rec["text"] = pptx_text(tb)
+                    rec["math"] = tb.find(".//" + q("a14", "m")) is not None
+            elif tag == "pic":
+                rec["cls"] = "pic"
+                nvp = el.find(q("p", "nvPicPr"))
+                rec["media"] = nvp is not None and (nvp.find(".//" + q("a", "videoFile")) is not None or
+                                                    nvp.find(".//" + q("a", "audioFile")) is not None)
+            elif tag == "cxnSp":
+                rec["cls"] = "cxn"
+            elif tag == "grpSp":
+                rec["cls"] = "grp"
+            else:
+                rec["cls"] = "gf"
+                gd = el.find(".//" + q("a", "graphicData"))
+                uri = gd.get("uri", "") if gd is not None else ""
+                rec["gf"] = "table" if uri.endswith("/table") else "chart" if uri.endswith("/chart") else "ole"
+                if rec["gf"] == "table":
+                    cells = []
+                    for tr in el.iter(q("a", "tr")):
+                        for tc in tr.findall(q("a", "tc")):
+                            tb = tc.find(q("a", "txBody"))
+                            cells.append(norm_text(pptx_text(tb)) if tb is not None else "")
+                    rec["cells"] = cells
+                if rec["gf"] == "chart":
+                    ch = gd.find(q("c", "chart")) if gd is not None else None
+                    rec["chart_rid"] = ch.get(q("r", "id")) if ch is not None else None
+            elems.append(rec)
+            if tag == "grpSp" and xf:
+                (ox, oy), (cx, cy), _, cho, che = xf
+                cho = cho or (ox, oy)
+                che = che or (cx, cy)
+                ksx = cx / che[0] if che[0] else 1.0
+                ksy = cy / che[1] if che[1] else 1.0
+                sx, sy, tx, ty = tf
+                ntf = (sx * ksx, sy * ksy, sx * (ox - cho[0] * ksx) + tx, sy * (oy - cho[1] * ksy) + ty)
+                walk(el, ntf, depth + 1)
+            elif tag == "grpSp":
+                walk(el, tf, depth + 1)
+
+    if tree is not None:
+        walk(tree, (1.0, 1.0, 0.0, 0.0), 0)
+    return root, elems
+
+
+def placeholder_geometry(pkg: Package, slide_part: str):
+    out = {}
+    chain = []
+    lay = pkg.related(slide_part, "/slideLayout")
+    if lay:
+        chain.append(lay[0])
+        mas = pkg.related(lay[0], "/slideMaster")
+        if mas:
+            chain.append(mas[0])
+    for part in reversed(chain):             # master first, layout overrides
+        try:
+            root = ET.fromstring(pkg.parts[part])
+        except Exception:
+            continue
+        for sp in root.iter(q("p", "sp")):
+            ph = sp.find(".//" + q("p", "ph"))
+            xf = _xfrm(sp, "sp")
+            if ph is not None and xf:
+                out[(ph.get("type", "obj"), ph.get("idx", ""))] = xf
+                out[(ph.get("type", "obj"), None)] = xf
+    return out
+
+
+def scan_pptx(pkg: Package):
+    slides = []
+    for part in pkg.slide_parts():
+        root, elems = scan_pptx_slide(pkg, part)
+        notes = ""
+        for np_ in pkg.related(part, "/notesSlide"):
+            nroot = ET.fromstring(pkg.parts[np_])
+            for sp in nroot.iter(q("p", "sp")):
+                ph = sp.find(".//" + q("p", "ph"))
+                if ph is not None and ph.get("type") == "body":
+                    tb = sp.find(q("p", "txBody"))
+                    if tb is not None:
+                        notes = pptx_text(tb)
+        effects = sum(1 for c in root.iter(q("p", "cTn")) if c.get("presetClass") and
+                      c.get("presetClass") != "mediacall")
+        tr = root.find(q("p", "transition"))
+        if tr is None:
+            for ac in root.findall(q("mc", "AlternateContent")):
+                if ac.find(".//" + q("p", "transition")) is not None:
+                    tr = ac
+        slides.append({"part": part, "elems": elems, "notes": notes, "effects": effects,
+                       "transition": tr is not None, "hidden": root.get("show") in ("0", "false")})
+    return slides
+
+
+def pair_elements(odp_elems, pptx_elems):
+    a = [PPTX_CLASS.get(e["kind"], "other") for e in odp_elems]
+    b = [e["cls"] for e in pptx_elems]
+    pairs = []
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+            for k in range(i2 - i1):
+                pairs.append((odp_elems[i1 + k], pptx_elems[j1 + k]))
+    # Second chance: pair leftovers by identical non-empty name
+    used_o = {id(o) for o, _ in pairs}
+    used_p = {id(p) for _, p in pairs}
+    by_name = {}
+    for p in pptx_elems:
+        if id(p) not in used_p and p["name"]:
+            by_name.setdefault(p["name"], []).append(p)
+    for o in odp_elems:
+        if id(o) in used_o or not o["name"]:
+            continue
+        lst = by_name.get(o["name"])
+        if lst:
+            pairs.append((o, lst.pop(0)))
+    return pairs
+
+
+# --------------------------------------------------------------------------- #
+#  Text surgery helpers for the PPTX XML
+# --------------------------------------------------------------------------- #
+def shape_span(xml: str, shape_id: int, tag: str):
+    """(start, end) of the <p:TAG> element whose cNvPr has this id, or None."""
+    ms = list(re.finditer(r'<p:cNvPr\s+id="%d"[\s/>]' % shape_id, xml))
+    if len(ms) != 1:
+        return None
+    pos = ms[0].start()
+    starts = [xml.rfind("<p:%s>" % tag, 0, pos), xml.rfind("<p:%s " % tag, 0, pos)]
+    start = max(starts)
+    if start < 0:
+        return None
+    end = xml.find("</p:%s>" % tag, pos)
+    if end < 0:
+        return None
+    return start, end + len("</p:%s>" % tag)
+
+
+# --------------------------------------------------------------------------- #
+#  Fonts
+# --------------------------------------------------------------------------- #
+class FontFile:
+    def __init__(self, data: bytes, source: str, index: int = 0):
+        self.data, self.source = data, source
+        self.ok = False
+        self.reason = ""
+        self.collection = False
+        try:
+            self._parse(index)
+            self.ok = True
+        except Exception as ex:          # noqa
+            self.reason = "unreadable font file (%s)" % ex
+
+    def _parse(self, index=0):
+        d = self.data
+        tag = d[:4]
+        if tag in (b"wOFF", b"wOF2"):
+            raise ValueError("web font")
+        base = 0
+        if tag == b"ttcf":               # collection: readable for metrics, not embeddable as is
+            self.collection = True
+            nfonts = struct.unpack(">I", d[8:12])[0]
+            if index >= nfonts:
+                raise ValueError("bad collection index")
+            base = struct.unpack(">I", d[12 + 4 * index:16 + 4 * index])[0]
+            tag = d[base:base + 4]
+        self.cff = tag == b"OTTO"
+        num = struct.unpack(">H", d[base + 4:base + 6])[0]
+        self.tables = {}
+        for i in range(num):
+            t, _, off, ln = struct.unpack(">4sIII", d[base + 12 + 16 * i: base + 28 + 16 * i])
+            self.tables[t.decode("latin-1")] = (off, ln)
+        for need in ("name", "OS/2", "head"):
+            if need not in self.tables:
+                raise ValueError("no %s table" % need)
+        self.variable = "fvar" in self.tables
+        o, ln = self.tables["OS/2"]
+        self.os2 = d[o:o + ln]
+        self.fstype = struct.unpack(">H", self.os2[8:10])[0]
+        self.weight = struct.unpack(">H", self.os2[4:6])[0]
+        self.fsselection = struct.unpack(">H", self.os2[62:64])[0]
+        self.italic = bool(self.fsselection & 1)
+        self.bold = bool(self.fsselection & 0x20)
+        o, ln = self.tables["head"]
+        self.csa = struct.unpack(">I", d[o + 8:o + 12])[0]
+        self.names = self._names()
+        self.family = self.names.get(1, "")
+        self.subfamily = self.names.get(2, "")
+        self.upm = struct.unpack(">H", d[o + 18:o + 20])[0] or 1000
+
+    def vertical_metrics(self):
+        """(ascent, descent) per em, chosen the way LibreOffice's VCL does it."""
+        d = self.data
+        asc = desc = 0.0
+        if "hhea" in self.tables:
+            o, _ = self.tables["hhea"]
+            a, de = struct.unpack(">hh", d[o + 4:o + 8])
+            if a >= 0 and de <= 0:
+                asc, desc = a, -de
+        os2 = self.os2
+        if len(os2) >= 78:
+            ta, td = struct.unpack(">hh", os2[68:72])
+            wa, wd = struct.unpack(">HH", os2[74:78])
+            if asc == 0 and desc == 0:
+                asc, desc = wa, wd
+            if self.fsselection & 0x80 and ta >= 0 and td <= 0 and (ta or td):
+                asc, desc = ta, -td
+        if asc + desc <= 0:
+            return None
+        return asc / self.upm, desc / self.upm
+
+    def _names(self):
+        d = self.data
+        o, _ = self.tables["name"]
+        _, count, stroff = struct.unpack(">HHH", d[o:o + 6])
+        best = {}
+        for i in range(count):
+            pid, eid, lid, nid, ln, noff = struct.unpack(">HHHHHH", d[o + 6 + 12 * i:o + 18 + 12 * i])
+            raw = d[o + stroff + noff:o + stroff + noff + ln]
+            if pid == 3 and eid in (0, 1, 10):
+                s, pr = raw.decode("utf-16-be", "replace"), (0 if lid == 0x409 else 1)
+            elif pid == 0:
+                s, pr = raw.decode("utf-16-be", "replace"), 2
+            elif pid == 1 and eid == 0:
+                s, pr = raw.decode("mac_roman", "replace"), 3
+            else:
+                continue
+            if nid not in best or pr < best[nid][0]:
+                best[nid] = (pr, s)
+        return {k: v[1] for k, v in best.items()}
+
+    def embeddable(self):
+        if self.fstype & 0x0200:
+            return False, "the font's licence allows bitmap embedding only"
+        if self.fstype & 0x0002:
+            return False, "the font's licence forbids embedding (restricted)"
+        if self.fstype & 0x0004 and not self.fstype & 0x0008:
+            return False, "the font's licence allows read-only embedding (PowerPoint would lock editing)"
+        return True, ""
+
+    def slot(self):
+        return {(False, False): "regular", (True, False): "bold", (False, True): "italic",
+                (True, True): "boldItalic"}[(self.bold, self.italic)]
+
+
+def cff_to_truetype(data: bytes) -> bytes:
+    """Convert a CFF-flavoured OpenType font to TrueType outlines (needs fonttools)."""
+    from fontTools.ttLib import TTFont, newTable          # noqa
+    from fontTools.pens.cu2quPen import Cu2QuPen           # noqa
+    from fontTools.pens.ttGlyphPen import TTGlyphPen       # noqa
+    font = TTFont(io.BytesIO(data))
+    order = font.getGlyphOrder()
+    gs = font.getGlyphSet()
+    glyf = newTable("glyf")
+    glyf.glyphOrder = order
+    glyf.glyphs = {}
+    for name in order:
+        pen = TTGlyphPen(gs)
+        gs[name].draw(Cu2QuPen(pen, max_err=1.0, reverse_direction=True))
+        glyf.glyphs[name] = pen.glyph()
+    font["loca"] = newTable("loca")
+    font["glyf"] = glyf
+    font["head"].glyphDataFormat = 0
+    maxp = newTable("maxp")
+    maxp.tableVersion = 0x00010000
+    for k in ("maxZones",):
+        setattr(maxp, k, 1)
+    for k in ("maxTwilightPoints", "maxStorage", "maxFunctionDefs", "maxInstructionDefs",
+              "maxStackElements", "maxSizeOfInstructions"):
+        setattr(maxp, k, 0)
+    maxp.maxComponentElements = max((len(getattr(g, "components", []) or []) for g in glyf.glyphs.values()),
+                                    default=0)
+    font["maxp"] = maxp
+    post = font["post"]
+    post.formatType = 2.0
+    post.extraNames = []
+    post.mapping = {}
+    post.glyphOrder = order
+    for t in ("CFF ", "CFF2", "VORG"):
+        if t in font:
+            del font[t]
+    font.sfntVersion = "\x00\x01\x00\x00"
+    out = io.BytesIO()
+    font.save(out)
+    return out.getvalue()
+
+
+def ttf_to_eot(ttf: bytes) -> bytes:
+    """Wrap a TrueType font in an uncompressed EOT container (what PowerPoint calls .fntdata)."""
+    ff = FontFile(ttf, "")
+    if not ff.ok:
+        raise ValueError(ff.reason)
+    os2 = ff.os2
+    panose = os2[32:42]
+    ur = struct.unpack(">4I", os2[42:58])
+    cp = struct.unpack(">2I", os2[78:86]) if len(os2) >= 86 else (0, 0)
+    names = b""
+    for nid in (1, 2, 5, 4):            # family, style, version, full name
+        b = ff.names.get(nid, "").encode("utf-16-le")
+        names += struct.pack("<H", len(b)) + b + struct.pack("<H", 0)
+    names += struct.pack("<H", 0)       # RootStringSize
+    head_len = 82
+    total = head_len + len(names) + len(ttf)
+    header = struct.pack("<IIII", total, len(ttf), 0x00020001, 0) + panose + \
+        struct.pack("<BBIHH", 1, 1 if ff.italic else 0, ff.weight, ff.fstype, 0x504C) + \
+        struct.pack("<4I", *ur) + struct.pack("<2I", *cp) + struct.pack("<I", ff.csa) + \
+        b"\x00" * 16 + struct.pack("<H", 0)
+    assert len(header) == head_len
+    return header + names + ttf
+
+
+class FontLocator:
+    def __init__(self):
+        self.have_fc = shutil.which("fc-list") is not None
+        self._list = None
+        self._match = {}
+        self._parsed = {}
+
+    def _fc_list(self):
+        if self._list is None:
+            self._list = []
+            if self.have_fc:
+                try:
+                    r = run(["fc-list", "-f", "%{file}\t%{index}\t%{family}\n"], timeout=120)
+                    for line in r.stdout.decode("utf-8", "replace").splitlines():
+                        parts = line.split("\t")
+                        if len(parts) == 3:
+                            fams = [f.strip().lower() for f in parts[2].split(",")]
+                            self._list.append((parts[0], parts[1], fams))
+                except Exception:
+                    pass
+        return self._list
+
+    def installed(self, family: str) -> bool:
+        f = family.lower()
+        return any(f in fams for _, _, fams in self._fc_list())
+
+    def rendered_as(self, family: str) -> str:
+        """Which family fontconfig hands to LibreOffice for this name."""
+        if family not in self._match:
+            res = ""
+            if self.have_fc:
+                try:
+                    r = run(["fc-match", "-f", "%{family[0]}", family], timeout=60)
+                    res = r.stdout.decode("utf-8", "replace").strip()
+                except Exception:
+                    pass
+            self._match[family] = res
+        return self._match[family]
+
+    def metrics(self, family: str):
+        """Vertical metrics of the font file LibreOffice uses for this family name, or None."""
+        key = family.lower()
+        if not hasattr(self, "_metrics"):
+            self._metrics = {}
+        if key in self._metrics:
+            return self._metrics[key]
+        res = None
+        if self.have_fc:
+            try:
+                r = run(["fc-match", "-f", "%{file}\t%{index}", family + ":style=Regular"], timeout=60)
+                path, _, idx = r.stdout.decode("utf-8", "replace").partition("\t")
+                if path and os.path.isfile(path):
+                    with open(path, "rb") as fh:
+                        ff = FontFile(fh.read(), path, int(idx or 0))
+                    if ff.ok:
+                        res = ff.vertical_metrics()
+            except Exception:
+                res = None
+        self._metrics[key] = res
+        return res
+
+    def files_for(self, family: str, extra: list | None = None):
+        """slot -> FontFile for the Windows-style (nameID 1) family."""
+        f = family.lower()
+        cands = []
+        for path, index, fams in self._fc_list():
+            if f in fams and index in ("0", ""):
+                if path not in self._parsed:
+                    try:
+                        with open(path, "rb") as fh:
+                            self._parsed[path] = FontFile(fh.read(), path)
+                    except OSError:
+                        continue
+                cands.append(self._parsed[path])
+        for i, data in enumerate(extra or []):
+            cands.append(FontFile(data, "embedded in the ODP"))
+        slots = {}
+        problems = []
+        for ff in cands:
+            if not ff.ok:
+                problems.append(ff.reason)
+                continue
+            if ff.family.lower() != f:
+                continue
+            if ff.collection:
+                problems.append("it is stored in a font collection (.ttc), which cannot be embedded")
+                continue
+            s = ff.slot()
+            cur = slots.get(s)
+            if cur is None or (cur.cff and not ff.cff):
+                slots[s] = ff
+        return slots, problems
+
+
+def collect_typefaces(pkg: Package):
+    """typeface -> set of part names where it's used for Latin text / symbols / bullets."""
+    used = {}
+    pat = re.compile(r'<a:(?:latin|sym|buFont)\s+[^>]*?typeface="([^"]*)"')
+    for name in pkg.order:
+        if not name.endswith(".xml") or not name.startswith("ppt/"):
+            continue
+        if name.startswith(("ppt/notesSlides/", "ppt/notesMasters/", "ppt/handoutMasters/")):
+            continue
+        for m in pat.finditer(pkg.parts[name].decode("utf-8", "replace")):
+            tf = m.group(1)
+            if tf and not tf.startswith("+"):
+                used.setdefault(tf, set()).add(name)
+    return used
+
+
+def fix_fonts(pkg: Package, doc: OdpDoc, rep: Report, embed: bool, loc: FontLocator):
+    used = collect_typefaces(pkg)
+    # 1) metric twins -> Windows names (identical character widths, so identical line breaks)
+    renamed = {}
+    for tf in list(used):
+        twin = METRIC_TWINS.get(tf.lower())
+        if twin:
+            renamed[tf] = twin
+    if renamed:
+        pat = re.compile(r'(typeface=")(%s)(")' % "|".join(re.escape(t) for t in renamed))
+        for name in pkg.order:
+            if name.startswith("ppt/") and name.endswith(".xml"):
+                s = pkg.parts[name].decode("utf-8", "replace")
+                s2 = pat.sub(lambda m: m.group(1) + renamed[m.group(2)] + m.group(3), s)
+                if s2 != s:
+                    pkg.set_text(name, s2)
+        rep.add("ok", "Fonts", "mapped to metric-identical Windows fonts: " +
+                ", ".join("%s -> %s" % kv for kv in sorted(renamed.items())))
+        used = collect_typefaces(pkg)
+
+    # 2) what will Windows not have?
+    odp_fonts = odp_embedded_fonts(doc)
+    to_embed, missing_local, not_embeddable = {}, [], []
+    for tf in sorted(used, key=str.lower):
+        low = tf.lower()
+        if low in SYMBOL_FONTS:
+            continue                     # bullet/symbol fonts: glyph mapping, not text layout
+        if low in WINDOWS_FONTS:
+            if loc.have_fc and not loc.installed(tf):
+                got = loc.rendered_as(tf)
+                twin_ok = METRIC_TWINS.get(got.lower(), "").lower() == low
+                if not twin_ok:
+                    rep.add("warn", "Fonts",
+                            '"%s" is not installed here, so LibreOffice drew it with "%s".\n'
+                            'PowerPoint will use the real "%s", whose letters have other widths, so line\n'
+                            'breaks can differ. Fix: install "%s" on this PC (or switch that text to an\n'
+                            'installed font) and convert again.' % (tf, got or "a substitute", tf, tf))
+            continue
+        if not loc.have_fc and low not in odp_fonts:
+            not_embeddable.append((tf, "fontconfig (fc-list) is not available to locate the font"))
+            continue
+        if loc.have_fc and not loc.installed(tf) and low not in odp_fonts:
+            missing_local.append(tf)
+            continue
+        to_embed[tf] = odp_fonts.get(low, [])
+    for tf in missing_local:
+        got = loc.rendered_as(tf)
+        rep.add("warn", "Fonts",
+                '"%s" is not installed on this PC (LibreOffice showed "%s" instead) and is not a\n'
+                'Windows font either, so PowerPoint will substitute it too. Install the font and convert\n'
+                'again, or change that text to an installed font.' % (tf, got or "a substitute"))
+
+    if not to_embed:
+        if not renamed:
+            rep.add("ok", "Fonts", "all fonts are standard Windows fonts - nothing to embed")
+        return
+    if not embed:
+        rep.add("warn", "Fonts", "not embedded (--no-font-embedding): " + ", ".join(to_embed) +
+                "\nPowerPoint on Windows will substitute these, so line breaks can change.")
+        return
+
+    import importlib.util
+    have_ft = importlib.util.find_spec("fontTools") is not None
+
+    embedded, total_bytes = [], 0
+    pres = "ppt/presentation.xml"
+    entries = []
+    for tf, extra in to_embed.items():
+        slots, problems = loc.files_for(tf, extra)
+        if not slots:
+            why = problems[0] if problems else "no TrueType/OpenType file with this exact family name was found"
+            not_embeddable.append((tf, why))
+            continue
+        rids = {}
+        notes = []
+        for slot in ("regular", "bold", "italic", "boldItalic"):
+            ff = slots.get(slot)
+            if ff is None:
+                continue
+            ok, why = ff.embeddable()
+            if not ok:
+                notes.append("%s: %s" % (slot, why))
+                continue
+            data = ff.data
+            if ff.cff:
+                if not have_ft:
+                    notes.append("%s: .otf (CFF) font - run 'pip install fonttools' to embed it" % slot)
+                    continue
+                try:
+                    data = cff_to_truetype(data)
+                except Exception as ex:
+                    notes.append("%s: could not convert CFF outlines (%s)" % (slot, ex))
+                    continue
+            if len(data) > 30 * 1024 * 1024:
+                notes.append("%s: font file too large to embed (%d MB)" % (slot, len(data) // 2 ** 20))
+                continue
+            try:
+                eot = ttf_to_eot(data)
+            except Exception as ex:
+                notes.append("%s: %s" % (slot, ex))
+                continue
+            part = pkg.unique_name("ppt/fonts/font%d.fntdata")
+            pkg.add(part, eot)
+            total_bytes += len(eot)
+            rids[slot] = pkg.add_rel(pres, REL_FONT, part[len("ppt/"):])
+            if ff.variable:
+                notes.append("%s: variable font - PowerPoint shows its default instance" % slot)
+        if rids:
+            entries.append((tf, rids))
+            embedded.append("%s (%s)" % (tf, ", ".join(rids)))
+        grouped = {}
+        for n in notes:
+            slot, _, why = n.partition(": ")
+            grouped.setdefault(why, []).append(slot)
+        for why, slots_ in grouped.items():
+            if not rids:
+                not_embeddable.append((tf, why))
+            else:
+                rep.add("warn", "Fonts", '"%s" (%s): %s' % (tf, ", ".join(slots_), why))
+
+    if entries:
+        pkg.ensure_default_ct("fntdata", CT_FONTDATA)
+        s = pkg.text(pres)
+        xml = "".join(
+            '<p:embeddedFont><p:font typeface="%s"/>%s</p:embeddedFont>' % (
+                xml_escape(tf, {'"': "&quot;"}),
+                "".join('<p:%s r:id="%s"/>' % (slot, rid) for slot, rid in rids.items()))
+            for tf, rids in entries)
+        if "<p:embeddedFontLst>" in s:
+            s = s.replace("</p:embeddedFontLst>", xml + "</p:embeddedFontLst>", 1)
+        else:
+            # schema order: ... sldSz, notesSz, smartTags, embeddedFontLst, custShowLst, ...
+            m = None
+            for pattern in (r"<p:smartTags\b[^>]*/>", r"</p:smartTags>", r"<p:notesSz\b[^>]*/>",
+                            r"<p:sldSz\b[^>]*/>"):
+                m = re.search(pattern, s)
+                if m:
+                    break
+            if not m:
+                raise RuntimeError("presentation.xml has no notesSz/sldSz element")
+            s = s[:m.end()] + "<p:embeddedFontLst>" + xml + "</p:embeddedFontLst>" + s[m.end():]
+        if "embedTrueTypeFonts=" not in s:
+            s = re.sub(r"<p:presentation\b", '<p:presentation embedTrueTypeFonts="1"', s, count=1)
+        pkg.set_text(pres, s)
+        rep.add("ok", "Fonts", "embedded so Windows shows them exactly: %s  (+%.1f MB)" %
+                ("; ".join(embedded), total_bytes / 2 ** 20))
+    for tf, why in not_embeddable:
+        rep.add("warn", "Fonts", '"%s" could not be embedded: %s.\nPowerPoint will substitute it; '
+                'line breaks in that text can change.' % (tf, why))
+
+
+# --------------------------------------------------------------------------- #
+#  Text layout: the core of the "alignment" problem
+# --------------------------------------------------------------------------- #
+# Impress (ODP) spaces lines by each font's own ascent+descent and, between two
+# paragraphs, uses the LARGER of "space below" and "space above".
+# PowerPoint (and LibreOffice itself when it opens a PPTX) spaces every line at
+# 1.2 x font size, puts the first baseline 1.0 x font size below the top, and ADDS
+# "space below" and "space above".  Left alone, every multi-line block grows
+# taller in PowerPoint, overflows, and then auto-shrinks or pushes things around.
+# We rewrite each paragraph so the PowerPoint model produces the ODP geometry.
+PPT_LINE = 1.2
+
+_RPR_RE = re.compile(r"<a:(rPr|endParaRPr)\b([^>]*?)(/>|>(.*?)</a:\1>)", re.S)
+
+
+def _attr(attrs: str, name: str):
+    m = re.search(r'\b%s="([^"]*)"' % name, attrs)
+    return m.group(1) if m else None
+
+
+def _para_runs(p_inner: str):
+    """[(size_pt, typeface, escapement)] for the runs of a paragraph (endParaRPr if it has no runs).
+    escapement: superscript (>0) / subscript (<0) raise as a fraction of the font size."""
+    runs, endp = [], []
+    for m in _RPR_RE.finditer(p_inner):
+        sz = _attr(m.group(2), "sz")
+        base = _attr(m.group(2), "baseline")
+        lat = re.search(r'<a:latin\b[^>]*\btypeface="([^"]*)"', m.group(4) or "")
+        try:
+            esc = max(-1.0, min(1.0, int(base) / 100000.0)) if base else 0.0
+        except ValueError:
+            esc = 0.0
+        item = (float(sz) / 100.0 if sz else None, lat.group(1) if lat else None,
+                0.0 if m.group(1) == "endParaRPr" else esc)
+        (endp if m.group(1) == "endParaRPr" else runs).append(item)
+    return runs or endp
+
+
+ESC_PROP = 0.58          # size of raised/lowered text (LibreOffice's and PowerPoint's default)
+
+
+def _line_metrics(runs):
+    """(ascent, descent) of a line built from [(size, asc_ratio, desc_ratio, esc)], following
+    LibreOffice's text engine: escaped text counts at full size and again shifted at 58 % size."""
+    asc = desc = 0.0
+    for sz, a, d, esc in runs:
+        asc = max(asc, sz * a)
+        desc = max(desc, sz * d)
+        if esc > 0:
+            asc = max(asc, sz * a * ESC_PROP + esc * sz)
+        elif esc < 0:
+            desc = max(desc, sz * d * ESC_PROP - esc * sz)
+    return asc, desc
+
+
+def _set_child(ppr_inner: str, tag: str, xml: str, order: list) -> str:
+    """Replace or insert <a:TAG>...</a:TAG> inside a pPr, respecting the schema order."""
+    pat = re.compile(r"<a:%s>.*?</a:%s>|<a:%s/>" % (tag, tag, tag), re.S)
+    if pat.search(ppr_inner):
+        return pat.sub(xml, ppr_inner, count=1)
+    later = order[order.index(tag) + 1:]
+    pos = len(ppr_inner)
+    for t in later:
+        m = re.search(r"<a:%s\b" % t, ppr_inner)
+        if m:
+            pos = min(pos, m.start())
+    return ppr_inner[:pos] + xml + ppr_inner[pos:]
+
+
+PPR_ORDER = ["lnSpc", "spcBef", "spcAft", "buClrTx", "buClr", "buSzTx", "buSzPct", "buSzPts", "buFontTx",
+             "buFont", "buNone", "buAutoNum", "buChar", "buBlip", "tabLst", "defRPr", "extLst"]
+
+
+def _rewrite_ppr(p_xml: str, changes: dict) -> str:
+    """p_xml is '<a:p>...</a:p>'; changes maps tag -> xml."""
+    m = re.match(r"<a:p>(\s*)<a:pPr\b([^>]*?)(/>|>(.*?)</a:pPr>)", p_xml, re.S)
+    if m:
+        inner = m.group(4) or ""
+        for tag, xml in changes.items():
+            inner = _set_child(inner, tag, xml, PPR_ORDER)
+        new_ppr = "<a:pPr%s>%s</a:pPr>" % (m.group(2), inner)
+        return "<a:p>" + m.group(1) + new_ppr + p_xml[m.end():]
+    inner = ""
+    for tag, xml in changes.items():
+        inner = _set_child(inner, tag, xml, PPR_ORDER)
+    return "<a:p><a:pPr>%s</a:pPr>" % inner + p_xml[len("<a:p>"):]
+
+
+def _spacing_pts(p_xml: str, tag: str):
+    m = re.search(r"<a:pPr\b[^>]*>.*?</a:pPr>", p_xml, re.S)
+    if not m:
+        return 0.0
+    mm_ = re.search(r"<a:%s>\s*<a:spcPts val=\"(\d+)\"\s*/>\s*</a:%s>" % (tag, tag), m.group(0))
+    if mm_:
+        return int(mm_.group(1)) / 100.0
+    if "<a:%s>" % tag in m.group(0):
+        return None                      # percentage spacing: leave alone
+    return 0.0
+
+
+def _ppr_explicit(p_xml: str):
+    """Explicit pPr values of a paragraph: dict with marL/marR/indent (EMU or None) and
+    spcBef/spcAft (pt, None if absent, 'pct' if percentage)."""
+    m = re.match(r"<a:p>\s*<a:pPr\b([^>]*?)(/>|>(.*?)</a:pPr>)", p_xml, re.S)
+    attrs, inner = (m.group(1), m.group(3) or "") if m else ("", "")
+    out = {}
+    for k in ("marL", "marR", "indent"):
+        v = _attr(attrs, k)
+        out[k] = float(v) if v is not None else None
+    for k in ("spcBef", "spcAft"):
+        mm_ = re.search(r"<a:%s>\s*<a:(spcPts|spcPct) val=\"(-?\d+)\"" % k, inner)
+        out[k] = None if not mm_ else ("pct" if mm_.group(1) == "spcPct" else int(mm_.group(2)) / 100.0)
+    return out
+
+
+def _set_ppr(p_xml: str, attrs: dict, children: dict) -> str:
+    """Set pPr attributes and child elements of '<a:p>...</a:p>'."""
+    m = re.match(r"<a:p>(\s*)<a:pPr\b([^>]*?)(/>|>(.*?)</a:pPr>)", p_xml, re.S)
+    if m:
+        a, inner, rest = m.group(2), m.group(4) or "", p_xml[m.end():]
+    else:
+        a, inner, rest = "", "", p_xml[len("<a:p>"):]
+    for k, v in attrs.items():
+        if re.search(r'\b%s="' % k, a):
+            a = re.sub(r'\b%s="[^"]*"' % k, '%s="%d"' % (k, v), a)
+        else:
+            a += ' %s="%d"' % (k, v)
+    for tag, xml in children.items():
+        inner = _set_child(inner, tag, xml, PPR_ORDER)
+    return "<a:p><a:pPr%s>%s</a:pPr>%s" % (a, inner, rest)
+
+
+def fix_paragraph_props(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
+    """LibreOffice leaves out paragraph spacing and indents in several situations (plain
+    left-aligned paragraphs; every placeholder/bullet paragraph in LibreOffice 7.x).
+    Fill in every missing value from the ODP, so PowerPoint never falls back to its own defaults."""
+    restored = 0
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if p["tag"] != "sp" or o["kind"] not in ("text", "shape") or p.get("math") or o["placeholder"]:
+                continue
+            el = o["el"].find(q("draw", "text-box")) if o["kind"] == "text" else o["el"]
+            if el is None:
+                continue
+            oparas = odf_paragraphs(el)
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            tb = re.search(r"<p:txBody>.*?</p:txBody>", blk, re.S)
+            if not tb:
+                continue
+            body = tb.group(0)
+            pparas = list(re.finditer(r"<a:p>.*?</a:p>", body, re.S))
+            if len(pparas) != len(oparas) or not oparas:
+                continue
+            out, last, changed = [], 0, False
+            for (pe, level), mp in zip(oparas, pparas):
+                p_xml = mp.group(0)
+                pr = odf_para_props(doc, o["el"], pe, level)
+                ex = _ppr_explicit(p_xml)
+                attrs, kids = {}, {}
+                for tag, key in (("spcBef", "margin-top"), ("spcAft", "margin-bottom")):
+                    if ex[tag] is None and pr[key] is not None:
+                        kids[tag] = '<a:%s><a:spcPts val="%d"/></a:%s>' % (tag, round(pr[key] / 127.0), tag)
+                if level == 0:                    # bullets/numbering indents are LibreOffice's job
+                    for a_, key in (("marL", "margin-left"), ("marR", "margin-right"), ("indent", "text-indent")):
+                        if ex[a_] is None and pr[key] is not None and (pr[key] or o["pclass"]):
+                            attrs[a_] = round(pr[key])
+                if attrs or kids:
+                    p_xml = _set_ppr(p_xml, attrs, kids)
+                    restored += 1
+                    changed = True
+                out.append(body[last:mp.start()])
+                out.append(p_xml)
+                last = mp.end()
+            if changed:
+                out.append(body[last:])
+                blk = blk[:tb.start()] + "".join(out) + blk[tb.end():]
+                pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+    if restored:
+        rep.add("ok", "Paragraphs", "filled in space above/below and indents for %d paragraph(s) that "
+                "LibreOffice's PPTX export leaves out" % restored)
+
+
+def _int(v, default=1):
+    try:
+        return max(1, int(v))
+    except (TypeError, ValueError):
+        return default
+
+
+def odp_table_grid(tbl):
+    """{(row, col): {"text", "covered", "rs", "cs"}} for an ODF table (repeats expanded)."""
+    grid, r = {}, 0
+    for row in tbl.iter(q("table", "table-row")):
+        rrep = min(_int(ga(row, "table", "number-rows-repeated")), 500)
+        cells = [c for c in row if c.tag in (q("table", "table-cell"), q("table", "covered-table-cell"))]
+        for _ in range(rrep):
+            c = 0
+            for cell in cells:
+                crep = min(_int(ga(cell, "table", "number-columns-repeated")), 500)
+                for _ in range(crep):
+                    grid[(r, c)] = {"text": norm_text(odf_text(cell)),
+                                    "covered": cell.tag == q("table", "covered-table-cell"),
+                                    "rs": _int(ga(cell, "table", "number-rows-spanned")),
+                                    "cs": _int(ga(cell, "table", "number-columns-spanned"))}
+                    c += 1
+            r += 1
+    return grid
+
+
+def pptx_table_grid(tbl):
+    grid = {}
+    for r, tr in enumerate(tbl.findall(q("a", "tr"))):
+        for c, tc in enumerate(tr.findall(q("a", "tc"))):
+            tb = tc.find(q("a", "txBody"))
+            grid[(r, c)] = {"text": norm_text(pptx_text(tb)) if tb is not None else "",
+                            "covered": tc.get("hMerge") in ("1", "true") or tc.get("vMerge") in ("1", "true"),
+                            "rs": _int(tc.get("rowSpan")), "cs": _int(tc.get("gridSpan"))}
+    return grid
+
+
+def visible_cells(grid):
+    """{anchor (r, c): text shown in that (possibly merged) cell, in Impress' reading order}."""
+    owner = {}
+    for (r, c), cell in sorted(grid.items()):
+        if not cell["covered"]:
+            for dr in range(cell["rs"]):
+                for dc in range(cell["cs"]):
+                    owner.setdefault((r + dr, c + dc), (r, c))
+    vis = {}
+    for pos in sorted(grid):
+        o = owner.get(pos, pos)
+        vis.setdefault(o, [])
+        if grid[pos]["text"]:
+            vis[o].append(grid[pos]["text"])
+    return {k: " ".join(v) for k, v in vis.items()}
+
+
+def fix_table_merged_text(pkg: Package, rep: Report):
+    """Text left inside a merged-away cell is shown by Impress but hidden by PowerPoint.
+    Move it into the visible merged cell, after that cell's own text, as Impress shows it."""
+    moved = 0
+    for part in pkg.slide_parts():
+        s = pkg.text(part)
+
+        def do_table(mt):
+            nonlocal moved
+            tbl = mt.group(0)
+            rows = list(re.finditer(r"<a:tr\b[^>]*>.*?</a:tr>", tbl, re.S))
+            cells = {}            # (r, c) -> [absolute start, end, attrs, inner]
+            for r, mr in enumerate(rows):
+                for c, mc in enumerate(re.finditer(r"<a:tc\b([^>]*?)(?:/>|>(.*?)</a:tc>)", mr.group(0), re.S)):
+                    cells[(r, c)] = [mr.start() + mc.start(), mr.start() + mc.end(), mc.group(1), mc.group(2) or ""]
+            owner = {}
+            for (r, c), (_, _, attrs, _) in sorted(cells.items()):
+                if re.search(r'\b[hv]Merge="(1|true)"', attrs):
+                    continue
+                rs = _int(_attr(attrs, "rowSpan"))
+                cs = _int(_attr(attrs, "gridSpan"))
+                for dr in range(rs):
+                    for dc in range(cs):
+                        owner.setdefault((r + dr, c + dc), (r, c))
+            extra = {}
+            cleared = set()
+            for pos, (_, _, attrs, inner) in sorted(cells.items()):
+                if not re.search(r'\b[hv]Merge="(1|true)"', attrs):
+                    continue
+                if not re.search(r"<a:t>[^<]*\S[^<]*</a:t>", inner):
+                    continue
+                anc = owner.get(pos)
+                if anc is None or anc == pos:
+                    continue
+                paras = re.findall(r"<a:p>.*?</a:p>", inner, re.S)
+                if paras:
+                    extra.setdefault(anc, []).extend(paras)
+                    cleared.add(pos)
+            if not extra:
+                return tbl
+            # rebuild the table text from the back so offsets stay valid
+            edits = []
+            for pos in cleared:
+                a, b, attrs, inner = cells[pos]
+                new_inner = re.sub(r"(<a:txBody>.*?)(<a:p>.*</a:p>|<a:p/>)(\s*</a:txBody>)",
+                                   lambda m: m.group(1) + "<a:p/>" + m.group(3), inner, count=1, flags=re.S)
+                edits.append((a, b, "<a:tc%s>%s</a:tc>" % (attrs, new_inner)))
+            for anc, paras in extra.items():
+                a, b, attrs, inner = cells[anc]
+                if "</a:txBody>" in inner:
+                    new_inner = inner.replace("</a:txBody>", "".join(paras) + "</a:txBody>", 1)
+                else:
+                    new_inner = "<a:txBody><a:bodyPr/><a:lstStyle/>%s</a:txBody>" % "".join(paras) + inner
+                edits.append((a, b, "<a:tc%s>%s</a:tc>" % (attrs, new_inner)))
+                moved += 1
+            for a, b, txt in sorted(edits, reverse=True):
+                tbl = tbl[:a] + txt + tbl[b:]
+            return tbl
+
+        s2 = re.sub(r"<a:tbl>.*?</a:tbl>", do_table, s, flags=re.S)
+        if s2 != s:
+            pkg.set_text(part, s2)
+    if moved:
+        rep.add("ok", "Tables", "%d merged table cell(s) had text hidden under the merge; it now shows in "
+                "the merged cell exactly as in Impress (PowerPoint would have hidden it)" % moved)
+
+
+def _line_split(ascent: float, height: float, prop: float, fixed: float | None = None):
+    """(space above the baseline, space below it) of one line, as LibreOffice's text engine lays it
+    out for proportional line spacing `prop` (or a fixed line height in pt)."""
+    if fixed is not None:
+        return fixed - (height - ascent), height - ascent
+    if prop < 1.0:
+        a = min(ascent, height * prop * 0.8)
+        return a, height * prop - a
+    return ascent + (prop - 1.0) * height, height - ascent
+
+
+def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
+    """Rewrite line spacing and paragraph gaps of one text body.
+    Returns (new_body, first_d) where first_d (pt) is how much lower PowerPoint would put
+    the first line than Impress does."""
+    if "<a14:m" in body or "<m:oMath" in body:
+        return body, None
+    if not re.search(r"<a:t>[^<]*\S[^<]*</a:t>", body):
+        return body, None                    # no visible text: nothing to lay out
+    paras = list(re.finditer(r"<a:p>.*?</a:p>", body, re.S))
+    if not paras:
+        return body, None
+    xmls = [mp.group(0) for mp in paras]
+    changes = [dict() for _ in paras]
+    info = [None] * len(paras)           # (above, below) per paragraph line: Impress and PowerPoint
+    first_d = None
+    # "Shrink text on overflow": Impress scales line spacing by (1 - r); PowerPoint subtracts r
+    # from the spacing percentage (ECMA-376 normAutofit/@lnSpcReduction) - aim at the same result
+    na = re.search(r"<a:normAutofit\b[^>]*>", body)
+    red = float(_attr(na.group(0), "lnSpcReduction") or 0) / 100000.0 if na else 0.0
+    red = red if 0.0 <= red < 0.9 else 0.0
+    for i, p_xml in enumerate(xmls):
+        runs = _para_runs(p_xml)
+        spc = re.search(r"<a:lnSpc>\s*<a:(spcPct|spcPts) val=\"(\d+)\"\s*/>\s*</a:lnSpc>", p_xml)
+        fixed = int(spc.group(2)) / 100.0 if spc and spc.group(1) == "spcPts" else None
+        P = int(spc.group(2)) / 100000.0 if spc and fixed is None else 1.0
+        if not runs or not all(sz and tf for sz, tf, _ in runs):
+            continue
+        mets = []
+        for sz, tf, esc in runs:
+            mt = loc.metrics(tf)
+            if mt is None:
+                st["unknown"].add(tf)
+                break
+            mets.append((sz, mt[0], mt[1], esc))
+        else:
+            asc, desc = _line_metrics(mets)                       # Impress: real font metrics
+            pasc, pdesc = _line_metrics([(sz, 1.0, PPT_LINE - 1.0, esc) for sz, _, _, esc in mets])
+            newp = P
+            if fixed is None:
+                # whole percent: LibreOffice reads line spacing as an integer percentage
+                newp = round((P * (1.0 - red) * (asc + desc) / (pasc + pdesc) + red) * 100) / 100.0
+                if abs(newp - P) > 0.0005:
+                    changes[i]["lnSpc"] = '<a:lnSpc><a:spcPct val="%d"/></a:lnSpc>' % round(newp * 100000)
+                    st["par"] += 1
+            imp = _line_split(asc, asc + desc, P * (1.0 - red) if fixed is None else P, fixed)
+            ppt = _line_split(pasc, pasc + pdesc, newp - red if fixed is None else newp, fixed)
+            info[i] = (imp, ppt)
+            if i == 0:
+                first_d = ppt[0] - imp[0]
+    # paragraph gaps: Impress takes max(after, before), PowerPoint adds them; where the two
+    # programs split a line differently above/below its baseline, the gap absorbs the difference
+    for i in range(1, len(paras)):
+        bef = _spacing_pts(xmls[i], "spcBef")
+        aft = _spacing_pts(xmls[i - 1], "spcAft")
+        if bef is None or aft is None:
+            continue                         # spacing given as a percentage: leave it alone
+        if "spcAft" in changes[i - 1]:
+            aft = changes[i - 1]["_aft"]
+        want = max(aft, bef)
+        if info[i - 1] and info[i]:
+            corr = (info[i - 1][0][1] + info[i][0][0]) - (info[i - 1][1][1] + info[i][1][0])
+            want += corr
+            st.setdefault("corr", {})[i] = max(want, 0.0) - max(aft, bef)
+        nb = want - aft
+        if nb < 0:
+            na = max(0.0, aft + nb)
+            nb = 0.0
+            if abs(na - aft) > 0.005:
+                changes[i - 1]["spcAft"] = '<a:spcAft><a:spcPts val="%d"/></a:spcAft>' % round(na * 100)
+                changes[i - 1]["_aft"] = na
+        if abs(nb - bef) > 0.005:
+            changes[i]["spcBef"] = '<a:spcBef><a:spcPts val="%d"/></a:spcBef>' % round(nb * 100)
+            st["gap"] += 1
+    out, last = [], 0
+    for mp, p_xml, ch in zip(paras, xmls, changes):
+        ch = {k: v for k, v in ch.items() if not k.startswith("_")}
+        out.append(body[last:mp.start()])
+        out.append(_rewrite_ppr(p_xml, ch) if ch else p_xml)
+        last = mp.end()
+    out.append(body[last:])
+    return "".join(out), first_d
+
+
+def _shift_insets(attrs: str, top: str, bottom: str, first_d, st: dict, anchor: str = "t"):
+    """Move the text up by first_d points by trading top inset for bottom inset.
+    Returns (new_attrs, left_emu): left_emu is the part that could not be absorbed (top anchoring
+    with too little top inset)."""
+    if not first_d or abs(first_d) <= 0.05:
+        return attrs, 0.0
+    t = float(_attr(attrs, top) or 45720)
+    b = float(_attr(attrs, bottom) or 45720)
+    if t < 0 or b < 0:                     # unusual insets written on purpose: leave them
+        return attrs, 0.0
+    d = first_d * 12700.0
+    left = 0.0
+    if anchor == "ctr":
+        # the text block is centred between the insets: moving it by d needs t - b to change by 2d
+        delta = t - b - 2 * d
+        nt = max(0.0, t - d)
+        nbv = nt - delta
+        if nbv < 0:
+            nbv, nt = 0.0, delta
+    elif anchor == "b":
+        nbv = b + d
+        nt = t - d
+        if nbv < 0:
+            nbv = 0.0
+        nt = max(0.0, nt)
+    else:
+        nt = t - d
+        if nt < 0:
+            left = -nt
+            nt = 0.0
+        nbv = max(0.0, b + (d - left))
+    st["left"] = max(st["left"], left)
+    out = attrs
+    for name, val in ((top, nt), (bottom, nbv)):
+        if re.search(r'\b%s="' % name, out):
+            out = re.sub(r'\b%s="[^"]*"' % name, '%s="%d"' % (name, round(val)), out)
+        else:
+            out += ' %s="%d"' % (name, round(val))
+    return out, left
+
+
+def _invisible_box(sp_xml: str) -> bool:
+    """True for a shape without fill, outline, shadow or rotation (a plain text box)."""
+    m = re.search(r"<p:spPr\b[^>]*>(.*?)</p:spPr>", sp_xml, re.S)
+    if not m:
+        return False
+    sppr = m.group(1)
+    if re.search(r'<a:xfrm\b[^>]*\b(rot|flipV|flipH)="(?!0)', sppr):
+        return False
+    if "<a:custGeom" in sppr or "<a:effectLst>" in sppr or "<a:effectDag" in sppr:
+        return False
+    body = re.sub(r"<a:xfrm\b.*?</a:xfrm>|<a:prstGeom\b.*?</a:prstGeom>", "", sppr, flags=re.S)
+    ln = re.search(r"<a:ln\b[^>]*?(/>|>(.*?)</a:ln>)", body, re.S)
+    fill = re.sub(r"<a:ln\b.*?(/>|</a:ln>)", "", body, flags=re.S)
+    if not re.search(r"<a:noFill\s*/>", fill) or re.search(r"<a:(solidFill|gradFill|blipFill|pattFill)", fill):
+        return False
+    if ln is None or not re.search(r"<a:noFill\s*/>", ln.group(0)):
+        return False
+    st_ = re.search(r"<p:style>.*?</p:style>", sp_xml, re.S)
+    if st_ and re.search(r'<a:(lnRef|fillRef|effectRef) idx="[1-9]', st_.group(0)):
+        return False
+    return True
+
+
+def fix_text_layout(pkg: Package, loc: FontLocator, rep: Report, tables: bool = False):
+    """tables=False: text boxes and shapes; tables=True: table cells only."""
+    st = {"par": 0, "gap": 0, "box": 0, "cell": 0, "left": 0.0, "unknown": set()}
+    for part in pkg.slide_parts():
+        s = pkg.text(part)
+
+        raise_boxes = []
+
+        def do_shape_body(mb):
+            st["corr"] = {}
+            body, first_d = _layout_paragraphs(mb.group(0), loc, st)
+            ids = re.findall(r'<p:cNvPr\s+id="(\d+)"', s[:mb.start()])
+            if st["corr"] and ids:            # deliberate gap changes, so CHECK 1 can expect them
+                corr_map = getattr(pkg, "gap_corr", None)
+                if corr_map is None:
+                    corr_map = pkg.gap_corr = {}
+                corr_map[(part, int(ids[-1]))] = dict(st["corr"])
+            bm = re.search(r"<a:bodyPr\b([^>]*?)(/?)>", body)
+            if first_d is not None and bm and not re.search(r'\bvert="(?!horz)', bm.group(1)):
+                anchor = _attr(bm.group(1), "anchor") or "t"
+                attrs2, left = _shift_insets(bm.group(1), "tIns", "bIns", first_d, st, anchor)
+                if attrs2 != bm.group(1):
+                    body = body[:bm.start()] + "<a:bodyPr%s%s>" % (attrs2, bm.group(2)) + body[bm.end():]
+                    st["box"] += 1
+                if left > 0 and ids:
+                    raise_boxes.append((int(ids[-1]), left))
+            return body
+
+        def do_cell(mc):
+            cell = mc.group(0)
+            tb = re.search(r"<a:txBody>.*?</a:txBody>", cell, re.S)
+            if not tb:
+                return cell
+            body, first_d = _layout_paragraphs(tb.group(0), loc, st)
+            cell = cell[:tb.start()] + body + cell[tb.end():]
+            tp = re.search(r"<a:tcPr\b([^>]*?)(/?)>", cell)
+            if first_d is not None and tp and not re.search(r'\bvert="(?!horz)', tp.group(1)):
+                attrs2, _ = _shift_insets(tp.group(1), "marT", "marB", first_d, st,
+                                          _attr(tp.group(1), "anchor") or "t")
+                if attrs2 != tp.group(1):
+                    cell = cell[:tp.start()] + "<a:tcPr%s%s>" % (attrs2, tp.group(2)) + cell[tp.end():]
+                    st["cell"] += 1
+            return cell
+
+        if not tables:
+            s2 = re.sub(r"<p:txBody>.*?</p:txBody>", do_shape_body, s, flags=re.S)
+        else:
+            # Table cells: PowerPoint lays out cell text with the same fixed line model and grows
+            # rows whose text no longer fits - compensating keeps every row at its Impress height.
+            s2 = re.sub(r"<a:tc\b[^>]*(?<!/)>.*?</a:tc>", do_cell, s, flags=re.S)
+        # Top-anchored text boxes with no top inset left: an invisible box can simply start a little
+        # higher (and end at the same place), which lifts its text exactly as far as needed.
+        for sid, left in raise_boxes:
+            span = shape_span(s2, sid, "sp")
+            if not span:
+                continue
+            blk = s2[span[0]:span[1]]
+            off = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"\s*/>\s*<a:ext cx="(\d+)" cy="(\d+)"\s*/>', blk)
+            if not off or not _invisible_box(blk) or "<p:ph" in blk:
+                continue
+            lift = int(round(left))
+            new_xf = '<a:off x="%s" y="%d"/><a:ext cx="%s" cy="%d"/>' % (
+                off.group(1), int(off.group(2)) - lift, off.group(3), int(off.group(4)) + lift)
+            blk = blk[:off.start()] + new_xf + blk[off.end():]
+            s2 = s2[:span[0]] + blk + s2[span[1]:]
+            lifted = getattr(pkg, "lifted", None)
+            if lifted is None:
+                lifted = pkg.lifted = {}
+            lifted[(part, sid)] = lift
+            st["lift"] = st.get("lift", 0) + 1
+            st["left_after"] = st.get("left_after", 0.0)
+        for sid, left in raise_boxes:
+            if (part, sid) not in getattr(pkg, "lifted", {}):
+                st["left_after"] = max(st.get("left_after", 0.0), left)
+        if s2 != s:
+            pkg.set_text(part, s2)
+    if (st["par"] or st["gap"]) and not tables:
+        rep.add("ok", "Text", "line spacing matched to Impress in %d paragraph(s), %d paragraph gap(s) "
+                "and the first-line position of %d text box(es)\n(PowerPoint spaces lines differently; "
+                "without this, text blocks grow taller and wrap or shrink)" % (st["par"], st["gap"], st["box"]))
+    if (st["par"] or st["gap"]) and tables:
+        rep.add("ok", "Tables", "line spacing of %d table paragraph(s) matched to Impress, so PowerPoint keeps "
+                "every row at its Impress height (it would otherwise grow rows and push the table down)"
+                % st["par"])
+    st_holder = getattr(pkg, "_layout_stats", {})
+    st_holder["tables" if tables else "shapes"] = st["par"] + st["gap"] + st["cell"]
+    pkg._layout_stats = st_holder
+    if st.get("lift"):
+        rep.add("ok", "Text", "%d borderless text box(es) with no top margin start slightly higher so their "
+                "first line sits exactly where Impress draws it (the box outline is invisible)" % st["lift"])
+    if st.get("left_after", 0.0) > 1800:
+        rep.add("info", "Text", "some boxes with a visible outline/fill have no top margin to absorb the "
+                "first-line offset (up to %s left)" % mm(st["left_after"]), quiet=True)
+    for tf in sorted(st["unknown"]):
+        rep.add("warn", "Text", 'no metrics for font "%s" - its line spacing was left unchanged' % tf)
+
+
+# --------------------------------------------------------------------------- #
+#  Other repairs
+# --------------------------------------------------------------------------- #
+def pdf_page_map(oslides):
+    """slide index -> 1-based page in LibreOffice's PDF export (hidden slides are not exported)."""
+    out, page = {}, 0
+    for i, sl in enumerate(oslides):
+        if not sl["hidden"]:
+            page += 1
+            out[i] = page
+    return out
+
+
+def crop_png(pdf: str, page: int, geom, workdir: str, dpi=300) -> bytes | None:
+    """Rasterise one rectangle (EMU geometry) of a PDF page to PNG with pdftoppm."""
+    if not pdf or not shutil.which("pdftoppm"):
+        return None
+    x, y, w, h = [v / 914400.0 * dpi for v in geom[:4]]
+    prefix = os.path.join(workdir, "crop_%d_%d_%d" % (page, int(x), int(y)))
+    r = run(["pdftoppm", "-f", str(page), "-l", str(page), "-r", str(dpi), "-x", str(int(x)), "-y", str(int(y)),
+             "-W", str(max(1, int(round(w)))), "-H", str(max(1, int(round(h)))), "-png", "-singlefile",
+             pdf, prefix], timeout=300)
+    if r.returncode != 0 or not os.path.exists(prefix + ".png"):
+        return None
+    with open(prefix + ".png", "rb") as fh:
+        return fh.read()
+
+
+def fix_math(pkg: Package, doc: OdpDoc, oslides, pairs_by_slide, rep: Report, odp_pdf, workdir):
+    done = fallbacks = 0
+    pages = pdf_page_map(oslides)
+    for si, slide_pairs in enumerate(pairs_by_slide):
+        for o, p in slide_pairs:
+            if o["kind"] != "math" or not p.get("math"):
+                continue
+            base = odp_math_base_size(doc, o.get("obj", ""))
+            scale = odp_math_scale(doc, o.get("obj", ""), o["geom"])
+            sz = max(100, min(400000, int(round(base * scale * 100))))
+            part = p["part"]
+            s = pkg.text(part)
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            new = blk
+            # body: no insets, centred both ways, no wrapping -> the equation sits where Impress drew it
+            new = re.sub(r"<a:bodyPr\s*/>|<a:bodyPr\s*>\s*</a:bodyPr>",
+                         '<a:bodyPr wrap="none" lIns="0" tIns="0" rIns="0" bIns="0" anchor="ctr" '
+                         'anchorCtr="1"><a:noAutofit/></a:bodyPr>', new, count=1)
+            new = re.sub(r"<a:p>(\s*<a14:m>)", r'<a:p><a:pPr algn="ctr"/>\1', new)
+
+            def add_rpr(m):
+                inner = m.group(1)
+                if "<a:rPr" in inner:
+                    return m.group(0)
+                rpr = '<a:rPr lang="en-US" sz="%d"><a:latin typeface="Cambria Math"/></a:rPr>' % sz
+                mm_ = re.match(r"(\s*<m:rPr>.*?</m:rPr>|\s*<m:rPr\s*/>)", inner, re.S)
+                if mm_:
+                    inner = inner[:mm_.end()] + rpr + inner[mm_.end():]
+                else:
+                    inner = rpr + inner
+                return "<m:r>" + inner + "</m:r>"
+            new = re.sub(r"<m:r>(.*?)</m:r>", add_rpr, new, flags=re.S)
+            if new != blk:
+                s = s[:span[0]] + new + s[span[1]:]
+                span = (span[0], span[0] + len(new))
+                done += 1
+            # LibreOffice cannot read PowerPoint equations back; give it a picture in mc:Fallback
+            ac0 = s.rfind("<mc:AlternateContent", 0, span[0])
+            ac1 = s.find("</mc:AlternateContent>", span[1])
+            if ac0 >= 0 and ac1 > 0 and si in pages and o["geom"] and abs(o["geom"][4]) < 0.01:
+                seg = s[span[1]:ac1]
+                fm = re.search(r"<mc:Fallback\s*/>|<mc:Fallback>\s*</mc:Fallback>", seg)
+                png = crop_png(odp_pdf, pages[si], o["geom"], workdir) if fm else None
+                if png:
+                    media = pkg.unique_name("ppt/media/equation%d.png")
+                    pkg.add(media, png)
+                    pkg.ensure_default_ct("png", "image/png")
+                    rid = pkg.add_rel(part, REL_IMAGE, "../media/" + os.path.basename(media))
+                    g = o["geom"]
+                    pic = ('<mc:Fallback><p:pic><p:nvPicPr><p:cNvPr id="%d" name="%s"/><p:cNvPicPr>'
+                           '<a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill>'
+                           '<a:blip r:embed="%s"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>'
+                           '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm><a:prstGeom prst="rect">'
+                           '<a:avLst/></a:prstGeom></p:spPr></p:pic></mc:Fallback>' % (
+                               p["id"], xml_escape(p["name"], {'"': "&quot;"}), rid,
+                               round(g[0]), round(g[1]), round(g[2]), round(g[3])))
+                    a, b = span[1] + fm.start(), span[1] + fm.end()
+                    s = s[:a] + pic + s[b:]
+                    fallbacks += 1
+            pkg.set_text(part, s)
+    if done:
+        rep.add("ok", "Equations", "%d equation(s) stay editable PowerPoint equations, sized as in Impress "
+                "(PowerPoint would otherwise draw them at 18 pt)" % done)
+    if fallbacks:
+        rep.add("info", "Equations", "%d equation(s) also carry a picture for LibreOffice, which cannot read "
+                "PowerPoint equations back (edit equations in the .odp on Linux)" % fallbacks)
+    elif done:
+        rep.add("warn", "Equations", "if this PPTX is reopened in LibreOffice the equations will not show "
+                "(LibreOffice cannot read PowerPoint equations); install poppler-utils so a picture "
+                "can be added for it")
+
+
+def note_autofit(pkg: Package, rep: Report):
+    where = []
+    for i, part in enumerate(pkg.slide_parts()):
+        n = len(re.findall(r"<a:normAutofit\b[^>]*\bfontScale=", pkg.text(part)))
+        if n:
+            where.append("slide %d" % (i + 1) + (" (%d boxes)" % n if n > 1 else ""))
+    if where:
+        rep.add("info", "Autofit", "'Shrink text on overflow' is active on %s: PowerPoint shows it at the size "
+                "LibreOffice computed and only recalculates if you edit that text" % ", ".join(where))
+
+
+def fix_autogrow(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
+    done = 0
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if o["kind"] != "text" or o["pclass"] or p["tag"] != "sp":
+                continue
+            if (doc.shape_prop(o["el"], "draw", "auto-grow-height") or "").lower() != "true":
+                continue
+            if (doc.shape_prop(o["el"], "style", "shrink-to-fit") or "").lower() == "true":
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            if blk.count("<a:noAutofit/>") != 1:
+                continue
+            s = s[:span[0]] + blk.replace("<a:noAutofit/>", "<a:spAutoFit/>") + s[span[1]:]
+            pkg.set_text(p["part"], s)
+            done += 1
+    if done:
+        rep.add("ok", "Text boxes", "%d auto-growing text box(es) will keep growing while you type, "
+                "as in Impress" % done)
+
+
+# Classic Impress drawing objects (not text boxes, not the newer "basic shapes") never wrap their
+# text in Impress: a long line simply runs past the outline.  PowerPoint would wrap it.
+LEGACY_TEXT_TAGS = ("rect", "ellipse", "circle", "polygon", "polyline", "path", "regular-polygon", "caption")
+
+
+def _set_attr(tag_xml: str, name: str, value: str) -> str:
+    """Set (or replace) one attribute in a start tag such as '<a:bodyPr ...>'."""
+    if re.search(r'\s%s="[^"]*"' % re.escape(name), tag_xml):
+        return re.sub(r'(\s%s=")[^"]*(")' % re.escape(name), lambda m: m.group(1) + value + m.group(2),
+                      tag_xml, count=1)
+    end = len(tag_xml) - (2 if tag_xml.endswith("/>") else 1)
+    return tag_xml[:end] + ' %s="%s"' % (name, value) + tag_xml[end:]
+
+
+def fix_text_wrap(pkg: Package, pairs_by_slide, rep: Report):
+    done = 0
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if o["kind"] != "shape" or local(o["el"].tag) not in LEGACY_TEXT_TAGS or p["tag"] != "sp":
+                continue
+            if not o.get("text"):
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            m = re.search(r"<a:bodyPr\b[^>]*>", blk)
+            if not m or 'wrap="none"' in m.group(0):
+                continue
+            blk = blk[:m.start()] + _set_attr(m.group(0), "wrap", "none") + blk[m.end():]
+            s = s[:span[0]] + blk + s[span[1]:]
+            pkg.set_text(p["part"], s)
+            done += 1
+    if done:
+        rep.add("ok", "Text wrap", "%d classic drawing shape(s) keep their text on one line as in Impress "
+                "(PowerPoint would wrap it inside the outline)" % done)
+
+
+def fix_hyperlink_color(pkg: Package, rep: Report):
+    """Linked text keeps its own colour (Impress does not recolour links; PowerPoint would make them blue)."""
+    ext = ('<a:extLst><a:ext uri="{A12FA001-AC4F-418D-AE19-62706E023703}"><ahyp:hlinkClr xmlns:ahyp='
+           '"http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor" val="tx"/></a:ext></a:extLst>')
+    done = 0
+    for part in pkg.slide_parts():
+        s = pkg.text(part)
+
+        def sub(m):
+            nonlocal done
+            done += 1
+            return m.group(1) + ">" + ext + "</a:hlinkClick>"
+        # only links on text runs (inside <a:rPr>), not on whole shapes
+        s2 = re.sub(r'(<a:rPr\b[^>]*>(?:(?!</a:rPr>).)*?<a:hlinkClick\b[^>]*?r:id="[^"]+"[^>]*?)\s*/>',
+                    sub, s, flags=re.S)
+        if s2 != s:
+            pkg.set_text(part, s2)
+    if done:
+        rep.add("ok", "Links", "%d hyperlink(s) keep the text colour they have in Impress" % done)
+
+
+def fix_content_types(pkg: Package, rep: Report):
+    """Every file extension in the package gets a <Default> content type (strict readers want one,
+    even where LibreOffice only wrote a per-file <Override>)."""
+    ct = pkg.text("[Content_Types].xml")
+    over = {m.group(1).lstrip("/").lower(): m.group(2) for m in
+            re.finditer(r'<Override\b[^>]*PartName="([^"]+)"[^>]*ContentType="([^"]+)"', ct)}
+    known = dict(IMAGE_CT)
+    known.update(MEDIA_CT)
+    known.update({"fntdata": "application/x-fontdata", "xlsx": "application/vnd.openxmlformats-officedocument."
+                  "spreadsheetml.sheet", "bin": "application/vnd.openxmlformats-officedocument.oleObject",
+                  "svg": "image/svg+xml", "emf": "image/x-emf", "wmf": "image/x-wmf"})
+    added = []
+    for name in list(pkg.parts):
+        if name == "[Content_Types].xml" or "/" not in name and name.startswith("["):
+            continue
+        ext = os.path.splitext(name)[1].lower().lstrip(".")
+        if not ext or ext in ("xml", "rels") or ext in added:
+            continue
+        if re.search(r'<Default[^>]*Extension="%s"' % re.escape(ext), pkg.text("[Content_Types].xml"), re.I):
+            continue
+        ctype = over.get(name.lower()) or known.get(ext)
+        if ctype and (name.lower() in over or name.startswith("ppt/media/") or name.startswith("ppt/fonts/")
+                      or name.startswith("ppt/embeddings/")):
+            pkg.ensure_default_ct(ext, ctype)
+            added.append(ext)
+
+
+# --- shapes -------------------------------------------------------------------
+# Impress shape type -> (PowerPoint preset, default modifier).  LibreOffice 7.x writes these
+# as hand-made paths with wrong arc sizes whenever the shape is not square; newer releases
+# write the built-in preset, which is exactly what this restores.
+PRESET_FROM_ODF = {"round-rectangle": ("roundRect", 3600.0), "octagon": ("octagon", 5000.0),
+                   "cross": ("plus", 5400.0)}
+
+
+# Impress stretches these with the shape (thickness follows width and height separately);
+# PowerPoint's presets keep the thickness equal, so they are written as exact outlines.
+STRETCH_SHAPES = {"ring": 5400.0}
+
+
+def _stretch_geometry(kind: str, mod: float):
+    m = max(0.0, min(10800.0, mod))
+    pt = lambda x, y: '<a:pt x="%d" y="%d"/>' % (round(x), round(y))
+    head = '<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/>' \
+           '<a:pathLst><a:path w="21600" h="21600">'
+    tail = '</a:path></a:pathLst></a:custGeom>'
+    if kind == "ring":
+        r = 10800 - m
+        if r <= 0:
+            return None
+        return head + (
+            '<a:moveTo>%s</a:moveTo><a:arcTo wR="10800" hR="10800" stAng="0" swAng="21600000"/><a:close/>'
+            '<a:moveTo>%s</a:moveTo><a:arcTo wR="%d" hR="%d" stAng="0" swAng="-21600000"/><a:close/>' % (
+                pt(21600, 10800), pt(10800 + r, 10800), round(r), round(r))) + tail
+    return None
+
+
+# Impress (and PowerPoint-97-style) shapes whose outline Impress stretches with the shape, while
+# the PowerPoint preset LibreOffice writes keeps proportions - they look different whenever the
+# shape is not square.  They are written as exact outlines computed from the ODP's own geometry.
+OUTLINE_SHAPES = {"block-arc", "circular-arrow", "round-rectangular-callout", "cloud-callout",
+                  "forbidden", "octagon-bevel", "mso-spt100", "mso-spt89", "flowchart-or"}
+# shapes Impress draws from a built-in definition when the ODP stores no path
+BUILTIN_PATHS = {"frame": ("M 0 0 L 21600 0 21600 21600 0 21600 Z M ?f0 ?f0 L ?f0 ?f1 ?f1 ?f1 ?f1 ?f0 Z N",
+                           ["$0", "21600-$0"], [2700.0], "?f0 ?f0 ?f1 ?f1")}
+
+_EG_FUNCS = {"abs", "sqrt", "sin", "cos", "tan", "atan", "atan2", "min", "max", "if"}
+_EG_CONSTS = {"pi", "left", "top", "right", "bottom", "xstretch", "ystretch", "hasstroke", "hasfill",
+              "width", "height", "logwidth", "logheight"}
+_EG_TOKEN = re.compile(r"\?f\d+|\$\d+|(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[A-Za-z][A-Za-z0-9]*|[-+*/(),]|\S")
+
+
+class EnhancedGeometry:
+    """Evaluates an ODF draw:enhanced-geometry (equations and path) to plain outlines."""
+
+    def __init__(self, formulas, modifiers, consts):
+        self.code = []
+        for f in formulas:
+            self.code.append(self._compile(f))
+        self.mods = modifiers
+        self.consts = consts
+        self.cache = {}
+        self.busy = set()
+
+    @staticmethod
+    def _compile(formula: str):
+        out = []
+        for t in _EG_TOKEN.findall(formula or "0"):
+            if t.startswith("?f"):
+                out.append("F(%d)" % int(t[2:]))
+            elif t.startswith("$"):
+                out.append("M(%d)" % int(t[1:]))
+            elif t[0].isdigit() or t[0] == ".":
+                out.append(repr(float(t)))
+            elif t in "+-*/(),":
+                out.append(t)
+            elif t in _EG_FUNCS:
+                out.append("_" + t)
+            elif t in _EG_CONSTS:
+                out.append("C_" + t)
+            else:
+                raise ValueError("unsupported token %r in shape formula" % t)
+        return compile("".join(out) or "0", "<shape formula>", "eval")
+
+    def F(self, i: int) -> float:
+        if i in self.cache:
+            return self.cache[i]
+        if i in self.busy or i >= len(self.code):
+            raise ValueError("bad formula reference")
+        self.busy.add(i)
+        env = {"__builtins__": {}, "F": self.F, "M": self.M,
+               "_abs": abs, "_sqrt": lambda v: math.sqrt(max(0.0, v)), "_sin": math.sin, "_cos": math.cos,
+               "_tan": math.tan, "_atan": math.atan, "_atan2": math.atan2, "_min": min, "_max": max,
+               "_if": lambda c, a, b: a if c > 0 else b}
+        env.update({"C_" + k: v for k, v in self.consts.items()})
+        try:
+            v = float(eval(self.code[i], env))          # tokens checked in _compile: no names but ours
+        except ZeroDivisionError:
+            v = 0.0
+        self.busy.discard(i)
+        self.cache[i] = v
+        return v
+
+    def M(self, i: int) -> float:
+        return float(self.mods[i]) if i < len(self.mods) else 0.0
+
+    def value(self, tok: str) -> float:
+        if tok.startswith("?f"):
+            return self.F(int(tok[2:]))
+        if tok.startswith("$"):
+            return self.M(int(tok[1:]))
+        if tok in self.consts:
+            return float(self.consts[tok])
+        return float(tok)
+
+
+_K = 0.5522847498307936
+
+
+def _arc_bez(cx, cy, rx, ry, t0, t1):
+    """Cubic Bezier pieces of an ellipse arc (parametric angles in radians, y axis down)."""
+    out = []
+    n = max(1, int(math.ceil(abs(t1 - t0) / (math.pi / 2) - 1e-9)))
+    step = (t1 - t0) / n
+    for k in range(n):
+        a, b = t0 + k * step, t0 + (k + 1) * step
+        kk = 4.0 / 3.0 * math.tan((b - a) / 4.0)
+        p0 = (cx + rx * math.cos(a), cy + ry * math.sin(a))
+        p3 = (cx + rx * math.cos(b), cy + ry * math.sin(b))
+        p1 = (p0[0] - kk * rx * math.sin(a), p0[1] + kk * ry * math.cos(a))
+        p2 = (p3[0] + kk * rx * math.sin(b), p3[1] - kk * ry * math.cos(b))
+        out.append(("C", p1, p2, p3))
+    return out
+
+
+def enhanced_outline(path: str, eg: EnhancedGeometry):
+    """[(fill, stroke, [segments])] for an ODF enhanced path; segments are ("M", p), ("L", p),
+    ("C", p1, p2, p3), ("Z",)."""
+    toks = re.findall(r"\?f\d+|\$\d+|-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?|[A-Za-z]+", path)
+    groups, segs = [], []
+    fill, stroke = True, True
+    cur = None
+    start = None
+    i = 0
+    cmd = None
+
+    def is_param(t):
+        return t.startswith("?f") or t.startswith("$") or not t.isalpha() or t in _EG_CONSTS
+
+    def take(n):
+        nonlocal i
+        if i + n > len(toks) or not all(is_param(t) for t in toks[i:i + n]):
+            raise ValueError("short shape path")
+        vals = [eg.value(t) for t in toks[i:i + n]]
+        i += n
+        return vals
+
+    def lineto(p):
+        nonlocal cur
+        if cur is None:
+            segs.append(("M", p))
+        else:
+            segs.append(("L", p))
+        cur = p
+
+    def moveto(p):
+        nonlocal cur, start
+        segs.append(("M", p))
+        cur = start = p
+
+    def arc(cx, cy, rx, ry, t0, t1, new):
+        nonlocal cur
+        p0 = (cx + rx * math.cos(t0), cy + ry * math.sin(t0))
+        if new or cur is None:
+            moveto(p0)
+        else:
+            lineto(p0)
+        for sg in _arc_bez(cx, cy, rx, ry, t0, t1):
+            segs.append(sg)
+        cur = segs[-1][3]
+
+    quad_x = True
+    while i < len(toks):
+        t = toks[i]
+        if t.isalpha() and t not in _EG_CONSTS and len(t) == 1:
+            cmd = t
+            i += 1
+            quad_x = cmd == "X"
+            if cmd == "Z":
+                segs.append(("Z",))
+                cur = start
+                continue
+            if cmd == "N":
+                if segs:
+                    groups.append((fill, stroke, segs))
+                segs, fill, stroke, cur = [], True, True, None
+                continue
+            if cmd == "F":
+                fill = False
+                continue
+            if cmd == "S":
+                stroke = False
+                continue
+            if cmd in "HIJK":                    # shading of the fill: ignored (fill colour kept)
+                continue
+        elif not is_param(t):
+            raise ValueError("unsupported shape command %r" % t)
+        if cmd is None:
+            raise ValueError("shape path without command")
+        if cmd == "M":
+            moveto(tuple(take(2)))
+        elif cmd == "L":
+            lineto(tuple(take(2)))
+        elif cmd == "C":
+            v = take(6)
+            if cur is None:
+                moveto((v[0], v[1]))
+            segs.append(("C", (v[0], v[1]), (v[2], v[3]), (v[4], v[5])))
+            cur = (v[4], v[5])
+        elif cmd == "Q":
+            v = take(4)
+            if cur is None:
+                moveto((v[0], v[1]))
+            c1 = (cur[0] + 2.0 / 3 * (v[0] - cur[0]), cur[1] + 2.0 / 3 * (v[1] - cur[1]))
+            c2 = (v[2] + 2.0 / 3 * (v[0] - v[2]), v[3] + 2.0 / 3 * (v[1] - v[3]))
+            segs.append(("C", c1, c2, (v[2], v[3])))
+            cur = (v[2], v[3])
+        elif cmd in "TU":
+            x, y, w, h, a0, a1 = take(6)
+            if abs(w) < 1e-9 or abs(h) < 1e-9:
+                continue
+            full = int(a0) % 360 == int(a1) % 360
+            r0 = math.radians(a0)
+            r1 = r0 + 2 * math.pi if full else math.radians(a1)
+            while not full and r1 <= r0:
+                r1 += 2 * math.pi
+            # ODF angles turn counter-clockwise on screen: parametric angle is the negative
+            arc(x, y, abs(w), abs(h), -r0, -r1, cmd == "U")
+        elif cmd in "ABWV":
+            x1, y1, x2, y2, x3, y3, x4, y4 = take(8)
+            cx, cy, rx, ry = (x1 + x2) / 2.0, (y1 + y2) / 2.0, abs(x2 - x1) / 2.0, abs(y2 - y1) / 2.0
+            if rx < 1e-9 or ry < 1e-9:
+                continue
+            t0 = math.atan2((y3 - cy) / ry, (x3 - cx) / rx)
+            t1 = math.atan2((y4 - cy) / ry, (x4 - cx) / rx)
+            if cmd in "WV":                        # clockwise on screen: parametric angle grows
+                while t1 <= t0 + 1e-12:
+                    t1 += 2 * math.pi
+            else:
+                while t1 >= t0 - 1e-12:
+                    t1 -= 2 * math.pi
+            arc(cx, cy, rx, ry, t0, t1, cmd in "BV")
+        elif cmd in "XY":
+            x, y = take(2)
+            if cur is None:
+                moveto((x, y))
+                continue
+            p0, p1 = cur, (x, y)
+            if quad_x:      # leaves p0 horizontally
+                c1 = (p0[0] + _K * (p1[0] - p0[0]), p0[1])
+                c2 = (p1[0], p1[1] + _K * (p0[1] - p1[1]))
+            else:           # leaves p0 vertically
+                c1 = (p0[0], p0[1] + _K * (p1[1] - p0[1]))
+                c2 = (p1[0] + _K * (p0[0] - p1[0]), p1[1])
+            segs.append(("C", c1, c2, p1))
+            cur = p1
+            quad_x = not quad_x
+        else:
+            raise ValueError("unsupported shape command %r" % cmd)
+    if segs:
+        groups.append((fill, stroke, segs))
+    return groups
+
+
+def odp_shape_outline(eg_el, size_emu):
+    """custGeom XML that draws an ODP custom shape exactly as Impress does, or None."""
+    kind = ga(eg_el, "draw", "type", "")
+    path = ga(eg_el, "draw", "enhanced-path")
+    formulas = [ga(e, "draw", "formula", "0") for e in eg_el.findall(q("draw", "equation"))]
+    names = [ga(e, "draw", "name", "") for e in eg_el.findall(q("draw", "equation"))]
+    if any(n != "f%d" % k for k, n in enumerate(names)):
+        return None                              # equations not in the usual f0, f1 ... order
+    mods_txt = (ga(eg_el, "draw", "modifiers", "") or "").split()
+    areas = ga(eg_el, "draw", "text-areas", "")
+    vb = (ga(eg_el, "svg", "viewBox", "") or "0 0 21600 21600").split()
+    if not path:
+        if kind not in BUILTIN_PATHS:
+            return None
+        path, formulas, defaults, areas = BUILTIN_PATHS[kind]
+        mods_txt = mods_txt or [str(v) for v in defaults]
+    try:
+        vx, vy, vw, vh = [float(v) for v in vb]
+        mods = [float(v) for v in mods_txt]
+    except ValueError:
+        return None
+    if vw <= 0 or vh <= 0:
+        return None
+    w_emu, h_emu = size_emu
+    consts = {"pi": math.pi, "left": vx, "top": vy, "right": vx + vw, "bottom": vy + vh, "width": vw,
+              "height": vh, "logwidth": w_emu / 360.0, "logheight": h_emu / 360.0, "xstretch": 0.0,
+              "ystretch": 0.0, "hasstroke": 1.0, "hasfill": 1.0}
+    try:
+        eg = EnhancedGeometry(formulas, mods, consts)
+        groups = enhanced_outline(path, eg)
+        rect = None
+        if areas:
+            av = [eg.value(t) for t in areas.split()[:4]]
+            if len(av) == 4:
+                rect = av
+    except Exception:                            # any formula this writer cannot follow: keep LibreOffice's
+        return None
+    if not groups:
+        return None
+    S = 10.0                                     # path units: 1/10 of the shape's viewBox unit
+    W, H = int(round(vw * S)), int(round(vh * S))
+
+    def pt(p):
+        return '<a:pt x="%d" y="%d"/>' % (round((p[0] - vx) * S), round((p[1] - vy) * S))
+    paths = []
+    for fill, stroke, segs in groups:
+        body = []
+        for sg in segs:
+            if sg[0] == "M":
+                body.append("<a:moveTo>%s</a:moveTo>" % pt(sg[1]))
+            elif sg[0] == "L":
+                body.append("<a:lnTo>%s</a:lnTo>" % pt(sg[1]))
+            elif sg[0] == "C":
+                body.append("<a:cubicBezTo>%s%s%s</a:cubicBezTo>" % (pt(sg[1]), pt(sg[2]), pt(sg[3])))
+            else:
+                body.append("<a:close/>")
+        if not body or not body[0].startswith("<a:moveTo>"):
+            return None
+        paths.append('<a:path w="%d" h="%d"%s%s>%s</a:path>' % (
+            W, H, "" if fill else ' fill="none"', "" if stroke else ' stroke="0"', "".join(body)))
+    gd = ""
+    rect_xml = '<a:rect l="l" t="t" r="r" b="b"/>'
+    if rect:
+        l_, t_, r_, b_ = [min(max(v, lo), hi) for v, lo, hi in
+                          zip(rect, (vx, vy, vx, vy), (vx + vw, vy + vh, vx + vw, vy + vh))]
+        gd = ''.join('<a:gd name="%s" fmla="*/ %s %d %d"/>' % (n, dim, round((v - o) * S), d)
+                     for n, dim, v, o, d in (("txL", "w", l_, vx, W), ("txT", "h", t_, vy, H),
+                                             ("txR", "w", r_, vx, W), ("txB", "h", b_, vy, H)))
+        rect_xml = '<a:rect l="txL" t="txT" r="txR" b="txB"/>'
+    return ('<a:custGeom><a:avLst/><a:gdLst>%s</a:gdLst><a:ahLst/><a:cxnLst/>%s<a:pathLst>%s</a:pathLst>'
+            '</a:custGeom>' % (gd, rect_xml, "".join(paths)))
+
+
+def fix_shape_geometry(pkg: Package, pairs_by_slide, rep: Report):
+    fixed = 0
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if p["tag"] != "sp" or o["el"].tag != q("draw", "custom-shape"):
+                continue
+            eg = o["el"].find(q("draw", "enhanced-geometry"))
+            if eg is None:
+                continue
+            kind = ga(eg, "draw", "type", "")
+            if kind in OUTLINE_SHAPES:
+                g = o["geom"]
+                if not g or not g[2] or not g[3] or abs(g[2] / g[3] - 1.0) < 0.005 \
+                        or ga(eg, "draw", "mirror-horizontal") == "true" \
+                        or ga(eg, "draw", "mirror-vertical") == "true":
+                    continue                      # square shapes: LibreOffice's preset is already right
+                geo = odp_shape_outline(eg, (g[2], g[3]))
+                s = pkg.text(p["part"])
+                span = shape_span(s, p["id"], "sp")
+                if not geo or not span:
+                    continue
+                blk = s[span[0]:span[1]]
+                mc = re.search(r"<a:prstGeom\b[^>]*?(?:/>|>.*?</a:prstGeom>)|<a:custGeom>.*?</a:custGeom>",
+                               blk, re.S)
+                if not mc:
+                    continue
+                blk = blk[:mc.start()] + geo + blk[mc.end():]
+                pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+                fixed += 1
+                continue
+            if kind not in PRESET_FROM_ODF and kind not in STRETCH_SHAPES:
+                continue
+            vb = (ga(eg, "svg", "viewBox", "") or "").split()
+            if vb != ["0", "0", "21600", "21600"] or not ga(eg, "draw", "enhanced-path") \
+                    or ga(eg, "draw", "mirror-horizontal") == "true" \
+                    or ga(eg, "draw", "mirror-vertical") == "true":
+                continue
+            default = PRESET_FROM_ODF[kind][1] if kind in PRESET_FROM_ODF else STRETCH_SHAPES[kind]
+            mods = (ga(eg, "draw", "modifiers", "") or "").split()
+            try:
+                mod = float(mods[0]) if mods else default
+            except ValueError:
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            if kind in PRESET_FROM_ODF:
+                mc = re.search(r"<a:custGeom>.*?</a:custGeom>", blk, re.S)
+                if not mc:
+                    continue                      # LibreOffice already wrote the preset
+                adj = max(0, min(50000, round(mod / 21600.0 * 100000)))
+                geo = '<a:prstGeom prst="%s"><a:avLst><a:gd name="adj" fmla="val %d"/></a:avLst></a:prstGeom>' % (
+                    PRESET_FROM_ODF[kind][0], adj)
+            else:
+                mc = re.search(r"<a:prstGeom\b[^>]*?(?:/>|>.*?</a:prstGeom>)|<a:custGeom>.*?</a:custGeom>", blk, re.S)
+                if not mc:
+                    continue
+                geo = _stretch_geometry(kind, mod)
+                if not geo:
+                    continue
+            blk = blk[:mc.start()] + geo + blk[mc.end():]
+            pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+            fixed += 1
+    if fixed:
+        rep.add("ok", "Shapes", "%d stretched shape(s) (rounded rectangles, octagons, crosses, rings, frames, "
+                "arcs, callouts ...) redrawn exactly as Impress draws them (LibreOffice writes them distorted)"
+                % fixed)
+
+
+# --- pictures -----------------------------------------------------------------
+def gif_frames(data: bytes) -> int:
+    """Number of frames in a GIF (0 if not a GIF)."""
+    if data[:6] not in (b"GIF87a", b"GIF89a") or len(data) < 13:
+        return 0
+    pos = 13
+    if data[10] & 0x80:
+        pos += 3 * (2 << (data[10] & 7))
+    frames = 0
+    n = len(data)
+    while pos < n:
+        b = data[pos]
+        if b == 0x3B:                    # trailer
+            break
+        if b == 0x2C:                    # image descriptor
+            frames += 1
+            if pos + 10 > n:
+                break
+            flags = data[pos + 9]
+            pos += 10
+            if flags & 0x80:
+                pos += 3 * (2 << (flags & 7))
+            pos += 1                     # LZW minimum code size
+        elif b == 0x21:                  # extension
+            pos += 2
+        else:
+            break
+        while pos < n and data[pos]:     # data sub-blocks
+            pos += data[pos] + 1
+        pos += 1
+    return frames
+
+
+def image_size(data: bytes):
+    """(width, height) in pixels for PNG / GIF / JPEG / BMP, else None."""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return struct.unpack(">II", data[16:24])
+        if data[:6] in (b"GIF87a", b"GIF89a"):
+            return struct.unpack("<HH", data[6:10])
+        if data[:2] == b"BM":
+            w, h = struct.unpack("<ii", data[18:26])
+            return abs(w), abs(h)
+        if data[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = data[i + 1]
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                    return w, h
+                if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                    i += 2
+                    continue
+                i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    except Exception:
+        return None
+    return None
+
+
+def _sniff_ext(data: bytes) -> str | None:
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:2] == b"\xff\xd8":
+        return "jpeg"
+    if data[:2] == b"BM":
+        return "bmp"
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return "tiff"
+    if data[:4] == b"\x01\x00\x00\x00" and data[40:44] == b" EMF":
+        return "emf"
+    if data[:4] == b"\xd7\xcd\xc6\x9a":
+        return "wmf"
+    head = data[:2048].lstrip()
+    if head.startswith(b"<?xml") or head.startswith(b"<svg") or b"<svg" in head:
+        return "svg"
+    return None
+
+
+SVG_EXT_URI = "{96DAC541-7B7A-43D3-8B79-37D633B846F1}"
+SVG_NS = "http://schemas.microsoft.com/office/drawing/2016/SVG/main"
+
+
+def odp_picture_bytes(doc: OdpDoc, rec):
+    """Original bytes of an ODP picture (stored in the file, or linked from disk), or None."""
+    href = rec.get("href", "") or ""
+    inner = href[2:] if href.startswith("./") else href
+    if not inner:
+        return None
+    if "://" not in inner and not inner.startswith("/") and not inner.startswith(".."):
+        return doc.read(inner)
+    try:                                   # linked picture: relative to the folder of the .odp
+        if inner.lower().startswith("file:"):
+            path = urllib.parse.unquote(urllib.parse.urlparse(inner).path)
+        elif "://" in inner:
+            return None
+        else:
+            rel = urllib.parse.unquote(inner)
+            rel = rel[3:] if rel.startswith("../") else rel       # first ../ leaves the package
+            path = rel if rel.startswith("/") else os.path.join(doc.dir, rel)
+        with open(path, "rb") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def fix_pictures(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
+    """Put every picture back exactly as stored in the ODP: same bytes (so animated GIFs keep
+    every frame and photos are not re-compressed) and SVGs as vector graphics."""
+    restored, svg_added = 0, 0
+    done_parts = set()
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if o["kind"] != "image" or p["tag"] != "pic":
+                continue
+            data = odp_picture_bytes(doc, o)
+            if not data:
+                continue
+            kind = _sniff_ext(data)
+            part = p["part"]
+            s = pkg.text(part)
+            span = shape_span(s, p["id"], "pic")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            mb = re.search(r'<a:blip\b[^>]*\br:embed="([^"]+)"[^>]*?(/?)>', blk)
+            if not mb:
+                continue
+            rels = {rid: (typ, pkg.resolve(part, t), mode) for rid, typ, t, mode in pkg.rels(part)}
+            rel = rels.get(mb.group(1))
+            if not rel or rel[2] == "External" or rel[1] not in pkg.parts:
+                continue
+            media = rel[1]
+            cur = pkg.parts[media]
+            if kind == "svg":
+                if "svgBlip" in blk:
+                    continue
+                svg_part = pkg.unique_name("ppt/media/vector%d.svg")
+                pkg.add(svg_part, data)
+                pkg.ensure_default_ct("svg", "image/svg+xml")
+                rid = pkg.add_rel(part, REL_IMAGE, "../media/" + os.path.basename(svg_part))
+                ext = ('<a:ext uri="%s"><asvg:svgBlip xmlns:asvg="%s" r:embed="%s"/></a:ext>' %
+                       (SVG_EXT_URI, SVG_NS, rid))
+                if mb.group(2) == "/":           # <a:blip .../>
+                    new_blip = mb.group(0)[:-2] + "><a:extLst>%s</a:extLst></a:blip>" % ext
+                    blk = blk[:mb.start()] + new_blip + blk[mb.end():]
+                else:
+                    close = blk.find("</a:blip>", mb.end())
+                    inner = blk[mb.end():close]
+                    if "<a:extLst>" in inner:
+                        inner = inner.replace("</a:extLst>", ext + "</a:extLst>", 1)
+                    else:
+                        inner = inner + "<a:extLst>%s</a:extLst>" % ext
+                    blk = blk[:mb.end()] + inner + blk[close:]
+                s = s[:span[0]] + blk + s[span[1]:]
+                pkg.set_text(part, s)
+                svg_added += 1
+                continue
+            if kind not in ("png", "gif", "jpeg", "bmp") or cur == data or media in done_parts:
+                continue
+            # only when LibreOffice merely re-encoded the same picture (same pixel size)
+            if image_size(cur) is None or image_size(cur) != image_size(data):
+                continue
+            cur_ext = os.path.splitext(media)[1].lower().lstrip(".")
+            if cur_ext in (kind, "jpg" if kind == "jpeg" else kind):
+                pkg.parts[media] = data
+            else:
+                newp = pkg.unique_name("ppt/media/original%d." + ("jpeg" if kind == "jpeg" else kind))
+                pkg.add(newp, data)
+                pkg.ensure_default_ct("jpeg" if kind == "jpeg" else kind, IMAGE_CT[kind if kind != "jpeg" else "jpg"])
+                rid = pkg.add_rel(part, REL_IMAGE, "../media/" + os.path.basename(newp))
+                blk = blk[:mb.start()] + mb.group(0).replace('r:embed="%s"' % mb.group(1),
+                                                            'r:embed="%s"' % rid) + blk[mb.end():]
+                s = s[:span[0]] + blk + s[span[1]:]
+                pkg.set_text(part, s)
+            done_parts.add(media)
+            restored += 1
+    if restored:
+        rep.add("ok", "Pictures", "%d picture(s) put back byte-for-byte as stored in the ODP (LibreOffice had "
+                "re-encoded them)" % restored)
+    if svg_added:
+        rep.add("ok", "Pictures", "%d SVG graphic(s) kept as sharp vector graphics (LibreOffice had flattened "
+                "them to pixels)" % svg_added)
+
+
+def fix_linked_images(pkg: Package, doc: OdpDoc, rep: Report):
+    fixed, broken, embedded = 0, [], {}
+    for part in pkg.order:
+        if not re.match(r"ppt/(slides|slideLayouts|slideMasters)/[^/]+\.xml$", part):
+            continue
+        for rid, typ, target, mode in pkg.rels(part):
+            if mode != "External" or not typ or not typ.endswith(("/image", "/video", "/audio", "/media")):
+                continue
+            path = None
+            if target.lower().startswith("file:"):
+                path = urllib.parse.unquote(urllib.parse.urlparse(target).path)
+            elif "://" not in target:
+                path = os.path.normpath(os.path.join(doc.dir, urllib.parse.unquote(target)))
+            if not path or not os.path.isfile(path):
+                broken.append(target)
+                continue
+            ext = os.path.splitext(path)[1].lower().lstrip(".") or "png"
+            ctype = IMAGE_CT.get(ext) if typ.endswith("/image") else MEDIA_CT.get(ext)
+            if not ctype:
+                broken.append(target)
+                continue
+            if path in embedded:
+                media = embedded[path]
+            else:
+                with open(path, "rb") as fh:
+                    data = fh.read()
+                media = pkg.unique_name("ppt/media/linked%d." + ext)
+                pkg.add(media, data)
+                pkg.ensure_default_ct(ext, ctype)
+                embedded[path] = media
+            rn = pkg.rels_name(part)
+            rs = pkg.text(rn)
+            rel_target = os.path.relpath(media, os.path.dirname(part)).replace("\\", "/")
+            rs = re.sub(r'(<Relationship\b[^>]*\bId="%s"[^>]*?)\s+TargetMode="External"' % re.escape(rid),
+                        r"\1", rs)
+            rs = re.sub(r'(<Relationship\b[^>]*\bId="%s"[^>]*\bTarget=")[^"]*(")' % re.escape(rid),
+                        lambda m: m.group(1) + xml_escape(rel_target) + m.group(2), rs)
+            pkg.set_text(rn, rs)
+            s = pkg.text(part)
+            if typ.endswith("/image"):
+                s = s.replace('r:link="%s"' % rid, 'r:embed="%s"' % rid)
+            pkg.set_text(part, s)
+            fixed += 1
+    if fixed:
+        rep.add("ok", "Images", "%d picture(s)/clip(s) that the ODP only linked to are now stored inside the "
+                "PPTX (they would have been missing on the presentation PC)" % fixed)
+    for t in broken:
+        rep.add("fail", "Images", "linked file not found, it will be missing in PowerPoint: %s - put the file "
+                "next to the .odp (or insert it again in Impress) and reconvert" % urllib.parse.unquote(t))
+
+
+MEDIA_CT = {"mp4": "video/mp4", "m4v": "video/mp4", "mov": "video/quicktime", "wmv": "video/x-ms-wmv",
+            "avi": "video/x-msvideo", "mpg": "video/mpeg", "mpeg": "video/mpeg", "ogv": "video/ogg",
+            "webm": "video/webm", "mkv": "video/x-matroska", "3gp": "video/3gpp",
+            "mp3": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/mp4", "wma": "audio/x-ms-wma",
+            "ogg": "audio/ogg", "oga": "audio/ogg", "flac": "audio/flac", "aac": "audio/aac"}
+REL_VIDEO = REL + "video"
+REL_AUDIO = REL + "audio"
+REL_MS_MEDIA = "http://schemas.microsoft.com/office/2007/relationships/media"
+
+
+def make_png(w: int, h: int, pixel) -> bytes:
+    """Tiny PNG writer (RGB); pixel(x, y) -> (r, g, b)."""
+    import zlib
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.extend(pixel(x, y))
+
+    def chunk(t, d):
+        c = struct.pack(">I", len(d)) + t + d
+        return c + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
+def media_poster(data: bytes, ext: str, aspect: float, workdir: str, video: bool) -> bytes:
+    """First frame of the video (if ffmpeg is installed), else a dark poster with a play symbol."""
+    if video and shutil.which("ffmpeg"):
+        src = os.path.join(workdir, "poster_src." + ext)
+        out = os.path.join(workdir, "poster.png")
+        try:
+            with open(src, "wb") as fh:
+                fh.write(data)
+            r = run(["ffmpeg", "-loglevel", "error", "-y", "-i", src, "-frames:v", "1", out], timeout=60)
+            if r.returncode == 0 and os.path.isfile(out):
+                with open(out, "rb") as fh:
+                    png = fh.read()
+                if image_size(png):
+                    return png
+        except Exception:
+            pass
+    w = 480
+    h = max(16, min(1920, int(round(w / aspect)))) if aspect > 0 else 270
+    cx, cy, r = w / 2.0, h / 2.0, min(w, h) * 0.18
+
+    def px(x, y):
+        dx, dy = x - cx + r * 0.3, y - cy
+        if 0 <= dx <= r * 1.3 and abs(dy) <= (r * 1.3 - dx) * 0.6:
+            return (235, 235, 235)
+        return (32, 32, 36)
+    return make_png(w, h, px)
+
+
+def fix_media(pkg: Package, doc: OdpDoc, oslides, pairs_by_slide, rep: Report, workdir: str):
+    """Videos/sounds that LibreOffice's export dropped are put back as PowerPoint media."""
+    added, missing = 0, []
+    parts = pkg.slide_parts()
+    for si, sl in enumerate(oslides):
+        if si >= len(parts) or si >= len(pairs_by_slide):
+            break
+        paired = {id(o): p for o, p in pairs_by_slide[si]}
+        for k, o in enumerate(sl["elems"]):
+            if o["kind"] != "media" or id(o) in paired or o["depth"] != 0 or not o["geom"]:
+                continue
+            data = odp_picture_bytes(doc, o)
+            plug = o["el"].find(q("draw", "plugin"))
+            mime = (ga(plug, "draw", "mime-type", "") or "") if plug is not None else ""
+            href = o.get("href", "") or ""
+            ext = os.path.splitext(urllib.parse.unquote(href.split("?")[0]))[1].lower().lstrip(".")
+            if not data or ext not in MEDIA_CT:
+                missing.append("slide %d: '%s'" % (si + 1, o["name"] or os.path.basename(href) or "media"))
+                continue
+            video = mime.startswith("video") or MEDIA_CT[ext].startswith("video")
+            part = parts[si]
+            s = pkg.text(part)
+            g = o["geom"]
+            media = pkg.unique_name("ppt/media/media%d." + ext)
+            pkg.add(media, data)
+            pkg.ensure_default_ct(ext, MEDIA_CT[ext])
+            poster = media_poster(data, ext, g[2] / g[3] if g[3] else 0, workdir, video)
+            pname = pkg.unique_name("ppt/media/poster%d.png")
+            pkg.add(pname, poster)
+            pkg.ensure_default_ct("png", "image/png")
+            target = "../media/" + os.path.basename(media)
+            rid_link = pkg.add_rel(part, REL_VIDEO if video else REL_AUDIO, target)
+            rid_media = pkg.add_rel(part, REL_MS_MEDIA, target)
+            rid_img = pkg.add_rel(part, REL_IMAGE, "../media/" + os.path.basename(pname))
+            nid = max([int(x) for x in re.findall(r'<p:cNvPr\s+id="(\d+)"', s)] + [1]) + 1
+            name = xml_escape(o["name"] or os.path.basename(href), {'"': "&quot;"})
+            rot = ' rot="%d"' % round(g[4] * 60000) if abs(g[4]) > 0.01 else ""
+            pic = ('<p:pic><p:nvPicPr><p:cNvPr id="%d" name="%s"><a:hlinkClick r:id="" action="ppaction://media"/>'
+                   '</p:cNvPr><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr><a:%s r:link="%s"/>'
+                   '<p:extLst><p:ext uri="{DAA4B4D4-6D71-4841-9C94-3DE7FCFB9230}"><p14:media xmlns:p14="'
+                   'http://schemas.microsoft.com/office/powerpoint/2010/main" r:embed="%s"/></p:ext></p:extLst>'
+                   '</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed="%s"/><a:stretch><a:fillRect/></a:stretch>'
+                   '</p:blipFill><p:spPr><a:xfrm%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>'
+                   '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>' % (
+                       nid, name, "videoFile" if video else "audioFile", rid_link, rid_media, rid_img, rot,
+                       round(g[0]), round(g[1]), round(g[2]), round(g[3])))
+            # keep the stacking order: right after the nearest earlier element that exists in the PPTX
+            pos = None
+            for prev in reversed(sl["elems"][:k]):
+                p = paired.get(id(prev))
+                if prev["depth"] == 0 and p is not None and p["depth"] == 0:
+                    span = shape_span(s, p["id"], {"sp": "sp", "pic": "pic", "cxnSp": "cxnSp",
+                                                   "graphicFrame": "graphicFrame", "grpSp": "grpSp"}[p["tag"]])
+                    if span:
+                        pos = span[1]
+                        # inside an mc:AlternateContent (equations): go past the whole block
+                        if s.rfind("<mc:AlternateContent", 0, span[0]) > s.rfind("</mc:AlternateContent>", 0, span[0]):
+                            end = s.find("</mc:AlternateContent>", span[1])
+                            pos = end + len("</mc:AlternateContent>") if end >= 0 else None
+                        break
+            if pos is None:
+                m = re.search(r"</p:grpSpPr>|<p:grpSpPr\s*/>", s)
+                if m:
+                    pos = m.end()
+                else:
+                    m = re.search(r"<p:spTree\s*/>|<p:spTree>", s)
+                    if not m:
+                        missing.append("slide %d: '%s'" % (si + 1, o["name"] or "media"))
+                        continue
+                    head = ('<p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/>'
+                            '</p:nvGrpSpPr><p:grpSpPr/>')
+                    tail = "</p:spTree>" if m.group(0).endswith("/>") else ""
+                    s = s[:m.start()] + head + tail + s[m.end():]
+                    pos = m.start() + len(head)
+            s = s[:pos] + pic + s[pos:]
+            pkg.set_text(part, s)
+            added += 1
+    if added:
+        rep.add("ok", "Media", "%d video/sound clip(s) that LibreOffice's export left out are back in the PPTX, "
+                "stored inside the file so they play on the presentation PC" % added)
+    for m in missing:
+        rep.add("fail", "Media", "%s - the video/sound file could not be found or has an unknown format; "
+                "insert it again in Impress (Insert > Audio or Video) and reconvert" % m)
+
+
+# --- charts ------------------------------------------------------------------
+def _col(n: int) -> str:
+    s = ""
+    n += 1
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _cache(ref_el):
+    """(kind, n, {idx: value}) from c:strRef/c:numRef/c:strLit/c:numLit, or None."""
+    for ref in ref_el:
+        lt = local(ref.tag)
+        if lt in ("strRef", "numRef"):
+            cache = ref.find(q("c", "strCache" if lt == "strRef" else "numCache"))
+            if cache is None:
+                return ("str" if lt == "strRef" else "num", 0, {})
+            n = cache.find(q("c", "ptCount"))
+            cnt = int(n.get("val", "0")) if n is not None else 0
+            pts = {}
+            for pt in cache.findall(q("c", "pt")):
+                v = pt.find(q("c", "v"))
+                pts[int(pt.get("idx", "0"))] = v.text if v is not None else ""
+            return ("str" if lt == "strRef" else "num", cnt, pts)
+        if lt == "multiLvlStrRef":
+            return ("multi", 0, {})
+    return None
+
+
+def build_xlsx(cells: dict) -> bytes:
+    """cells: {(row, col): value(str|float)} -> minimal valid .xlsx bytes (Sheet1)."""
+    rows = {}
+    for (r, c), v in cells.items():
+        rows.setdefault(r, {})[c] = v
+    sd = []
+    for r in sorted(rows):
+        cs = []
+        for c in sorted(rows[r]):
+            v = rows[r][c]
+            ref = "%s%d" % (_col(c), r + 1)
+            if isinstance(v, float):
+                cs.append('<c r="%s"><v>%s</v></c>' % (ref, repr(v)))
+            else:
+                cs.append('<c r="%s" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' %
+                          (ref, xml_escape(str(v))))
+        sd.append('<row r="%d">%s</row>' % (r + 1, "".join(cs)))
+    sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+             '<sheetData>%s</sheetData></worksheet>' % "".join(sd))
+    files = {
+        "[Content_Types].xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-'
+            'officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.styles+xml"/></Types>',
+        "_rels/.rels":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/'
+            'styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml":
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill '
+            'patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>'
+            '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+        "xl/worksheets/sheet1.xml": sheet,
+    }
+    bio = io.BytesIO()
+    with zipfile.ZipFile(bio, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, t in files.items():
+            z.writestr(n, t.encode("utf-8"))
+    return bio.getvalue()
+
+
+def chart_with_sheet(xml: str):
+    """Return (new_chart_xml, xlsx_bytes) or (None, reason)."""
+    if "<c:externalData" in xml:
+        return None, "already has a data sheet"
+    root = ET.fromstring(xml.encode("utf-8"))
+    series = list(root.iter(q("c", "ser")))
+    if not series:
+        return None, "no data series"
+    info = []
+    for ser in series:
+        d = {"tx": None, "x": None, "y": None, "z": None, "x_tag": None, "y_tag": None}
+        for ch in ser:
+            lt = local(ch.tag)
+            if lt == "tx":
+                c = _cache(ch)
+                if c is not None and c[0] != "multi":
+                    d["tx"] = c
+            elif lt in ("cat", "xVal"):
+                d["x"] = _cache(ch)
+                d["x_tag"] = lt
+            elif lt in ("val", "yVal"):
+                d["y"] = _cache(ch)
+                d["y_tag"] = lt
+            elif lt == "bubbleSize":
+                d["z"] = _cache(ch)
+        for k in ("x", "y", "z"):
+            if d[k] is not None and d[k][0] == "multi":
+                return None, "multi-level categories are not supported"
+        if d["y"] is None:
+            return None, "a series without values"
+        info.append(d)
+    xs = [d["x"] for d in info if d["x"] is not None]
+    shared = len(xs) == len(info) and all(x == xs[0] for x in xs)
+    cells = {}
+    ref = lambda c, r1, r2=None: "Sheet1!$%s$%d" % (_col(c), r1 + 1) + (
+        ":$%s$%d" % (_col(c), r2 + 1) if r2 is not None else "")
+
+    def put(col, cache, header=None):
+        if header is not None:
+            cells[(0, col)] = header
+        kind, n, pts = cache
+        n = max(n, (max(pts) + 1) if pts else 0)
+        for i in range(n):
+            v = pts.get(i)
+            if v is None:
+                continue
+            if kind == "num":
+                try:
+                    cells[(i + 1, col)] = float(v)
+                    continue
+                except ValueError:
+                    pass
+            cells[(i + 1, col)] = v
+        return max(n, 1)
+
+    col = 1
+    if shared:
+        nx = put(0, xs[0])
+    per_ser = []
+    for d in info:
+        f = {}
+        if d["x"] is not None and not shared:
+            n = put(col, d["x"], "X")
+            f["x"] = ref(col, 1, n)
+            col += 1
+        elif d["x"] is not None:
+            f["x"] = ref(0, 1, nx)
+        header = None
+        if d["tx"] is not None:
+            header = d["tx"][2].get(0, "")
+        n = put(col, d["y"], header if header is not None else "Series %d" % len(per_ser))
+        f["tx"] = ref(col, 0)
+        f["y"] = ref(col, 1, n)
+        col += 1
+        if d["z"] is not None:
+            n = put(col, d["z"], "Size")
+            f["z"] = ref(col, 1, n)
+            col += 1
+        per_ser.append(f)
+    # Collect c:f in document order with their role, to rewrite them in place
+    roles = []
+    for ser, f in zip(series, per_ser):
+        for ch in ser:
+            lt = local(ch.tag)
+            role = {"tx": "tx", "cat": "x", "xVal": "x", "val": "y", "yVal": "y", "bubbleSize": "z"}.get(lt)
+            for fe in ch.iter(q("c", "f")):
+                roles.append(f.get(role) if role else None)
+    all_f = list(root.iter(q("c", "f")))
+    if len(all_f) != len(roles) or any(r is None for r in roles):
+        return None, "chart has formula references outside its data series"
+    it = iter(roles)
+    new = re.sub(r"<c:f>[^<]*</c:f>|<c:f/>", lambda m: "<c:f>%s</c:f>" % next(it), xml)
+    # externalData goes right after c:chart, c:spPr, c:txPr (schema order)
+    i = new.find("</c:chart>")
+    if i < 0:
+        return None, "unexpected chart structure"
+    i += len("</c:chart>")
+    while True:
+        j = i
+        while j < len(new) and new[j] in " \r\n\t":
+            j += 1
+        mm_ = re.match(r"<c:(spPr|txPr)\b[^>]*/>|<c:(spPr|txPr)\b.*?</c:\2>", new[j:], re.S)
+        if mm_:
+            i = j + mm_.end()
+            continue
+        break
+    new = new[:i] + '<c:externalData r:id="__RID__"><c:autoUpdate val="0"/></c:externalData>' + new[i:]
+    if 'xmlns:r="' not in new[:new.find(">", new.find("<c:chartSpace"))]:
+        new = new.replace("<c:chartSpace ", '<c:chartSpace xmlns:r="%s" ' % NS["r"], 1)
+    return new, build_xlsx(cells)
+
+
+def fix_charts(pkg: Package, rep: Report):
+    done, skipped = 0, []
+    for part in list(pkg.order):
+        if not re.match(r"ppt/charts/chart\d*\.xml$", part):
+            continue
+        try:
+            new, xlsx = chart_with_sheet(pkg.text(part))
+        except Exception as ex:          # never break the file because of a chart
+            new, xlsx = None, "could not analyse (%s)" % ex
+        if new is None:
+            if xlsx not in ("already has a data sheet", "no data series"):
+                skipped.append("%s: %s" % (os.path.basename(part), xlsx))
+            continue
+        emb = pkg.unique_name("ppt/embeddings/Microsoft_Excel_Worksheet%d.xlsx")
+        pkg.add(emb, xlsx)
+        pkg.ensure_default_ct("xlsx", CT_XLSX)
+        rid = pkg.add_rel(part, REL_PACKAGE, "../embeddings/" + os.path.basename(emb))
+        pkg.set_text(part, new.replace("__RID__", rid))
+        done += 1
+    if done:
+        rep.add("ok", "Charts", "%d chart(s) now carry their data sheet, so 'Edit Data' works in "
+                "PowerPoint" % done)
+    for s in skipped:
+        rep.add("warn", "Charts", "%s - the chart is shown correctly but PowerPoint's 'Edit Data' "
+                "will not open its numbers" % s)
+
+
+def fix_geometry(pkg: Package, pairs_by_slide, rep: Report):
+    """Move/resize top-level elements that drifted by more than the tolerance."""
+    moved = []
+    for si, slide_pairs in enumerate(pairs_by_slide):
+        for o, p in slide_pairs:
+            og, pg = o["geom"], p["geom"]
+            if not og or not pg or o["kind"] in ("group", "connector", "line", "3d") or p["depth"] or o["depth"]:
+                continue
+            lift = getattr(pkg, "lifted", {}).get((p["part"], p["id"]), 0)
+            if lift:                          # deliberately started higher (see fix_text_layout)
+                og = (og[0], og[1] - lift, og[2], og[3] + lift, og[4])
+            if p["tag"] not in ("sp", "pic", "graphicFrame") or o["name"] != p["name"]:
+                continue
+            if abs(((og[4] - pg[4]) + 180) % 360 - 180) > 0.05:
+                continue                          # rotation differs: report only, never guess
+            d = max(abs(og[i] - pg[i]) for i in range(4))
+            if d <= GEOM_TOLERANCE_EMU or d > GEOM_FIX_MAX_EMU:
+                continue
+            if o["kind"] == "table":        # PowerPoint sizes table rows itself
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], p["tag"])
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            xtag = "p:xfrm" if p["tag"] == "graphicFrame" else "a:xfrm"
+            m = re.search(r"<%s\b[^>]*>(.*?)</%s>" % (xtag, xtag), blk, re.S)
+            if not m:
+                continue
+            inner = m.group(1)
+            inner2 = re.sub(r'<a:off x="-?\d+" y="-?\d+"/>',
+                            '<a:off x="%d" y="%d"/>' % (round(og[0]), round(og[1])), inner, count=1)
+            inner2 = re.sub(r'<a:ext cx="\d+" cy="\d+"/>',
+                            '<a:ext cx="%d" cy="%d"/>' % (round(og[2]), round(og[3])), inner2, count=1)
+            if inner2 == inner:
+                continue
+            blk = blk[:m.start(1)] + inner2 + blk[m.end(1):]
+            pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+            moved.append("slide %d '%s' (%s)" % (si + 1, o["name"] or p["name"], mm(d)))
+    if moved:
+        rep.add("ok", "Geometry", "put back where the ODP has them: " + "; ".join(moved))
+
+
+# --------------------------------------------------------------------------- #
+#  Checks
+# --------------------------------------------------------------------------- #
+def _pptx_para_values(p_el):
+    """(marL, marR, indent, spcBef_emu, spcAft_emu) of an a:p; None for percentage spacing."""
+    ppr = p_el.find(q("a", "pPr"))
+    vals = [0.0, 0.0, 0.0, 0.0, 0.0]
+    if ppr is None:
+        return vals
+    for i, k in enumerate(("marL", "marR", "indent")):
+        vals[i] = float(ppr.get(k, "0"))
+    for i, k in ((3, "spcBef"), (4, "spcAft")):
+        e = ppr.find(q("a", k))
+        if e is not None:
+            pts = e.find(q("a", "spcPts"))
+            if pts is None:
+                return None
+            vals[i] = float(pts.get("val", "0")) * 127.0
+    return vals
+
+
+def compare_paragraphs(doc: OdpDoc, o, p, corr=None):
+    """Mismatch descriptions for spacing/indents of a text element ([] if all equal, None if
+    the element cannot be compared).  corr: {paragraph index: pt} deliberate gap changes that
+    keep the baselines where Impress has them."""
+    corr = corr or {}
+    if p["tag"] != "sp" or o["kind"] not in ("text", "shape") or p.get("math") or o["placeholder"]:
+        return None
+    el = o["el"].find(q("draw", "text-box")) if o["kind"] == "text" else o["el"]
+    tb = p["el"].find(q("p", "txBody"))
+    if el is None or tb is None:
+        return None
+    oparas = odf_paragraphs(el)
+    pparas = tb.findall(q("a", "p"))
+    if len(oparas) != len(pparas) or not oparas:
+        return None
+    bad = []
+    prev = None
+    tol = 1800.0
+    for k, ((pe, level), pp) in enumerate(zip(oparas, pparas)):
+        ov = odf_para_props(doc, o["el"], pe, level)
+        pv = _pptx_para_values(pp)
+        if pv is None or None in ov.values():
+            prev = None
+            continue
+        if level == 0:
+            for name, a, b in (("left indent", ov["margin-left"], pv[0]),
+                               ("right indent", ov["margin-right"], pv[1]),
+                               ("first-line indent", ov["text-indent"], pv[2])):
+                if abs(a - b) > tol:
+                    bad.append("paragraph %d %s %s vs %s" % (k + 1, name, mm(a), mm(b)))
+        if prev is not None:
+            g_odp = max(prev[0], ov["margin-top"]) + corr.get(k, 0.0) * 12700.0
+            g_ppt = prev[1] + pv[3]
+            if abs(g_odp - g_ppt) > tol:
+                bad.append("gap before paragraph %d %s vs %s" % (k + 1, mm(g_odp), mm(g_ppt)))
+        prev = (ov["margin-bottom"], pv[4])
+    return bad
+
+
+def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, rep: Report):
+    problems, notes_w = [], []
+    if len(oslides) != len(pslides):
+        rep.add("fail", "CHECK 1", "slide count differs: ODP %d, PPTX %d" % (len(oslides), len(pslides)))
+        return False
+    ss = doc.slide_size()
+    root = ET.fromstring(pkg.parts["ppt/presentation.xml"])
+    sz = root.find(q("p", "sldSz"))
+    if ss and sz is not None and None not in ss:
+        if abs(ss[0] - float(sz.get("cx"))) > GEOM_TOLERANCE_EMU or abs(ss[1] - float(sz.get("cy"))) > GEOM_TOLERANCE_EMU:
+            problems.append("slide size differs (ODP %s x %s, PPTX %s x %s)" %
+                            (mm(ss[0]), mm(ss[1]), mm(float(sz.get("cx"))), mm(float(sz.get("cy")))))
+    n_text = n_text_ok = n_cells = n_cells_ok = 0
+    n_img = n_img_p = n_tab = n_chart = n_math = 0
+    n_vals = n_vals_ok = 0
+    n_fx = n_fx_p = 0
+    n_notes = n_notes_ok = 0
+    n_pfmt = n_pfmt_ok = 0
+    n_img_exact = n_gif = n_gif_ok = 0
+    reencoded = 0
+    for si, (os_, ps, pairs) in enumerate(zip(oslides, pslides, pairs_by_slide)):
+        paired_o = {id(o) for o, _ in pairs}
+        for o in os_["elems"]:
+            if id(o) not in paired_o and o["kind"] not in ("group",):
+                if o["placeholder"]:
+                    continue
+                problems.append("slide %d: element '%s' (%s) has no counterpart in the PPTX" %
+                                (si + 1, o["name"] or "unnamed", o["kind"]))
+        for o, p in pairs:
+            k = o["kind"]
+            pb = compare_paragraphs(doc, o, p, getattr(pkg, "gap_corr", {}).get((p["part"], p["id"])))
+            if pb is not None:
+                n_pfmt += 1
+                if pb:
+                    problems.append("slide %d: '%s' paragraph formatting differs: %s" %
+                                    (si + 1, o["name"] or p["name"], "; ".join(pb[:3])))
+                else:
+                    n_pfmt_ok += 1
+            if k in ("text", "shape", "line", "connector", "frame") and norm_text(o["text"]):
+                n_text += 1
+                if norm_text(o["text"]) == norm_text(p["text"]):
+                    n_text_ok += 1
+                else:
+                    problems.append("slide %d: text of '%s' differs\n  ODP : %s\n  PPTX: %s" %
+                                    (si + 1, o["name"] or p["name"], norm_text(o["text"])[:90],
+                                     norm_text(p["text"])[:90]))
+            elif k == "table":
+                n_tab += 1
+                tbl_p = p["el"].find(".//" + q("a", "tbl"))
+                og = odp_table_grid(o["table"])
+                pg = pptx_table_grid(tbl_p) if tbl_p is not None else {}
+                ov, pvis = visible_cells(og), visible_cells(pg)
+                filled = [pos for pos, t in ov.items() if t]
+                n_cells += len(filled)
+                n_cells_ok += sum(1 for pos in filled if pvis.get(pos) == ov[pos])
+                diffs = [pos for pos in sorted(set(ov) | set(pvis)) if ov.get(pos, "") != pvis.get(pos, "")]
+                hidden = [pos for pos, c in pg.items() if c["covered"] and c["text"]]
+                if diffs:
+                    r_, c_ = diffs[0]
+                    problems.append("slide %d: table '%s' differs in %d cell(s); first at row %d, column %d:\n"
+                                    "  ODP : %s\n  PPTX: %s" % (si + 1, o["name"] or p["name"], len(diffs),
+                                                              r_ + 1, c_ + 1, ov.get((r_, c_), "")[:80],
+                                                              pvis.get((r_, c_), "")[:80]))
+                elif hidden:
+                    problems.append("slide %d: table '%s' has text hidden under %d merged cell(s) in PowerPoint" %
+                                    (si + 1, o["name"] or p["name"], len(hidden)))
+                spans_o = {pos: (c["rs"], c["cs"]) for pos, c in og.items() if not c["covered"]}
+                spans_p = {pos: (c["rs"], c["cs"]) for pos, c in pg.items() if not c["covered"]}
+                if not diffs and spans_o != spans_p:
+                    problems.append("slide %d: table '%s' merged-cell layout differs" % (si + 1, o["name"] or p["name"]))
+            elif k == "image":
+                n_img += 1
+                if p["cls"] == "pic":
+                    n_img_p += 1
+                data = odp_picture_bytes(doc, o)
+                href = o.get("href", "") or ""
+                if data is None and href and not doc.read(href[2:] if href.startswith("./") else href):
+                    problems.append("slide %d: picture '%s' is only linked to a file that does not exist (%s) - "
+                                    "it is empty in Impress too; put the file back (or insert the picture "
+                                    "again) and reconvert" % (si + 1, o["name"] or p["name"],
+                                                              urllib.parse.unquote(href)))
+                if data is not None and p["cls"] == "pic":
+                    kind = _sniff_ext(data)
+                    blip = p["el"].find(".//" + q("a", "blip"))
+                    rels = {rid: pkg.resolve(p["part"], t) for rid, _, t, _ in pkg.rels(p["part"])}
+                    media = rels.get(blip.get(q("r", "embed"))) if blip is not None else None
+                    cur = pkg.parts.get(media) if media else None
+                    if kind == "svg":
+                        svgb = p["el"].find(".//{%s}svgBlip" % SVG_NS)
+                        sv = pkg.parts.get(rels.get(svgb.get(q("r", "embed")))) if svgb is not None else None
+                        if sv == data:
+                            n_img_exact += 1
+                        else:
+                            reencoded += 1
+                    elif cur == data:
+                        n_img_exact += 1
+                    else:
+                        reencoded += 1
+                    if kind == "gif":
+                        fo_ = gif_frames(data)
+                        if fo_ > 1:
+                            n_gif += 1
+                            if cur is not None and gif_frames(cur) == fo_:
+                                n_gif_ok += 1
+                            else:
+                                problems.append("slide %d: animated GIF '%s' lost its animation (%d frames in ODP)" %
+                                                (si + 1, o["name"] or p["name"], fo_))
+            elif k == "math":
+                n_math += 1
+                if not p.get("math"):
+                    problems.append("slide %d: equation '%s' was not exported as an editable equation" %
+                                    (si + 1, o["name"] or p["name"]))
+            elif k == "chart":
+                n_chart += 1
+                ov = odp_chart_values(doc, o.get("obj", ""))
+                pv = None
+                rid = p.get("chart_rid")
+                if rid:
+                    targets = {r: pkg.resolve(p["part"], t) for r, _, t, _ in pkg.rels(p["part"])}
+                    cp = targets.get(rid)
+                    if cp in pkg.parts:
+                        croot = ET.fromstring(pkg.parts[cp])
+                        pv = []
+                        for nc in croot.iter(q("c", "numCache")):
+                            for v in nc.iter(q("c", "v")):
+                                try:
+                                    pv.append(float(v.text))
+                                except (TypeError, ValueError):
+                                    pass
+                if ov is not None and pv is not None:
+                    ok = sorted(round(x, 9) for x in ov) == sorted(round(x, 9) for x in pv)
+                    if not ok:  # local table can hold unused cells; plotted values must all exist
+                        remaining = [round(x, 9) for x in ov]
+                        ok = True
+                        for x in pv:
+                            if round(x, 9) in remaining:
+                                remaining.remove(round(x, 9))
+                            else:
+                                ok = False
+                                break
+                    n_vals += len(pv)
+                    if ok:
+                        n_vals_ok += len(pv)
+                    else:
+                        problems.append("slide %d: chart '%s' values differ from the ODP" %
+                                        (si + 1, o["name"] or p["name"]))
+        if norm_text(os_["notes"]):
+            n_notes += 1
+            if norm_text(os_["notes"]) == norm_text(ps["notes"]):
+                n_notes_ok += 1
+            else:
+                problems.append("slide %d: speaker notes differ" % (si + 1))
+        n_fx += os_["effects"]
+        n_fx_p += ps["effects"]
+        if os_["effects"] != ps["effects"]:
+            problems.append("slide %d: %d animation effect(s) in ODP, %d in PPTX" %
+                            (si + 1, os_["effects"], ps["effects"]))
+        if os_["transition"] and not ps["transition"]:
+            notes_w.append("slide %d: slide transition not exported" % (si + 1))
+        if os_["hidden"] != ps["hidden"]:
+            problems.append("slide %d: hidden/visible state differs" % (si + 1))
+    parts = ["%d/%d slides" % (len(pslides), len(oslides)),
+             "%d/%d text blocks" % (n_text_ok, n_text)]
+    if n_pfmt:
+        parts.append("%d/%d paragraph spacing+indent sets" % (n_pfmt_ok, n_pfmt))
+    if n_img:
+        parts.append("%d/%d pictures (%d byte-identical)" % (n_img_p, n_img, n_img_exact))
+    if n_gif:
+        parts.append("%d/%d animated GIFs with all frames" % (n_gif_ok, n_gif))
+    if n_tab:
+        parts.append("%d table(s), %d/%d cells" % (n_tab, n_cells_ok, n_cells))
+    if n_chart:
+        parts.append("%d chart(s), %d/%d data points" % (n_chart, n_vals_ok, n_vals))
+    if n_math:
+        parts.append("%d equation(s)" % n_math)
+    if n_notes:
+        parts.append("%d/%d speaker notes" % (n_notes_ok, n_notes))
+    parts.append("%d/%d animation effects" % (n_fx_p, n_fx))
+    level = "ok" if not problems else "fail"
+    rep.add(level, "CHECK 1", "content  " + ", ".join(parts))
+    for pr in problems:
+        rep.add("fail", "CHECK 1", pr)
+    for w in notes_w:
+        rep.add("warn", "CHECK 1", w)
+    if reencoded:
+        rep.add("info", "CHECK 1", "%d picture(s) are not byte-identical to the ODP (LibreOffice changed "
+                "their size or format; the picture is still present)" % reencoded)
+    return not problems
+
+
+def check_geometry(pairs_by_slide, rep: Report, lifted=None):
+    lifted = lifted or {}
+    n = n_ok = 0
+    worst = 0.0
+    bad = []
+    skipped = 0
+    for si, pairs in enumerate(pairs_by_slide):
+        for o, p in pairs:
+            if o["kind"] in ("group", "connector", "3d"):
+                continue
+            og, pg = o["geom"], p["geom"]
+            if not og or not pg:
+                skipped += 1
+                continue
+            lift = lifted.get((p["part"], p["id"]), 0)
+            if lift:      # borderless box intentionally started higher; its text stays in place
+                og = (og[0], og[1] - lift, og[2], og[3] + lift, og[4])
+            n += 1
+            d = max(abs(og[i] - pg[i]) for i in range(4))
+            if o["kind"] == "table":
+                d = max(abs(og[0] - pg[0]), abs(og[1] - pg[1]), abs(og[2] - pg[2]))  # rows size themselves
+            if o["kind"] == "math":
+                d = max(abs(og[0] - pg[0]), abs(og[1] - pg[1]))   # LibreOffice sizes formulas itself
+            dr = abs(((og[4] - pg[4]) + 180) % 360 - 180)
+            if o["kind"] == "line":
+                dr = 0.0
+            worst = max(worst, d)
+            if d <= GEOM_TOLERANCE_EMU and dr <= 0.05:
+                n_ok += 1
+            else:
+                bad.append("slide %d '%s': off by %s%s" % (si + 1, o["name"] or p["name"] or o["kind"], mm(d),
+                                                         ", rotation off by %.2f deg" % dr if dr > 0.05 else ""))
+    msg = "geometry %d/%d elements within 0.1 mm of the ODP (largest deviation %s)" % (n_ok, n, mm(worst))
+    rep.add("ok" if not bad else "fail", "CHECK 2", msg)
+    for b in bad:
+        rep.add("fail", "CHECK 2", b)
+    if skipped:
+        rep.add("info", "CHECK 2", "%d element(s) without comparable geometry (connectors, skewed shapes) "
+                "were checked visually only" % skipped, quiet=True)
+    return not bad
+
+
+def _read_ppm(path):
+    with open(path, "rb") as fh:
+        data = fh.read()
+    # P6 <w> <h> <max> <bytes>
+    toks, pos, n = [], 0, len(data)
+    while len(toks) < 4:
+        while pos < n and data[pos:pos + 1].isspace():
+            pos += 1
+        if pos >= n:
+            raise ValueError("truncated image file")
+        if data[pos:pos + 1] == b"#":
+            nl = data.find(b"\n", pos)
+            if nl < 0:
+                raise ValueError("truncated image file")
+            pos = nl + 1
+            continue
+        start = pos
+        while pos < n and not data[pos:pos + 1].isspace():
+            pos += 1
+        toks.append(data[start:pos])
+    pos += 1
+    if toks[0] != b"P6" or toks[3] != b"255":
+        raise ValueError("unexpected image format")
+    w, h = int(toks[1]), int(toks[2])
+    px = data[pos:pos + w * h * 3]
+    if len(px) != w * h * 3:
+        raise ValueError("truncated image file")
+    return w, h, px
+
+
+def pdf_pages(pdf: str) -> int:
+    """Number of pages of a PDF (pdfinfo, or a byte scan as fallback)."""
+    if shutil.which("pdfinfo"):
+        try:
+            r = run(["pdfinfo", pdf], timeout=120)
+            m = re.search(rb"^Pages:\s+(\d+)", r.stdout, re.M)
+            if m:
+                return int(m.group(1))
+        except Exception:
+            pass
+    with open(pdf, "rb") as fh:
+        return len(re.findall(rb"/Type\s*/Page(?![s\w])", fh.read()))
+
+
+def render_pages(lo: LibreOffice, src: str, workdir: str, tag: str, pdf: str | None = None):
+    """Rasterise every page; returns a list with a PPM path, or None for a page that failed."""
+    out = os.path.join(workdir, "render_" + tag)
+    os.makedirs(out, exist_ok=True)
+    if not pdf:
+        pdf = lo.convert(src, "pdf", out)
+    n = pdf_pages(pdf)
+    prefix = os.path.join(out, "p")
+
+    def num(f):
+        m = re.search(r"-(\d+)\.ppm$", f)
+        return int(m.group(1)) if m else 0
+    try:
+        r = run(["pdftoppm", "-r", str(VISUAL_DPI), pdf, prefix], timeout=900)
+        files = sorted(glob.glob(glob.escape(prefix) + "-*.ppm"), key=num)
+        if r.returncode == 0 and len(files) == n:
+            return files
+    except Exception:
+        pass
+    # page by page, so one page that poppler cannot draw does not hide the others
+    files = []
+    for i in range(1, n + 1):
+        pp = os.path.join(out, "single_%d" % i)
+        try:
+            run(["pdftoppm", "-r", str(VISUAL_DPI), "-f", str(i), "-l", str(i), "-singlefile", pdf, pp],
+                timeout=300)
+        except Exception:
+            pass
+        files.append(pp + ".ppm" if os.path.exists(pp + ".ppm") else None)
+    return files
+
+
+def _diff_pct(a, b, skip=()):
+    """% of pixels that differ even when a shift of one pixel (about 0.5 mm) is allowed.
+    skip: pixel rectangles (x0, y0, x1, y1) left out of the comparison."""
+    wa, ha, da = a
+    wb, hb, db = b
+    if (wa, ha) != (wb, hb):
+        return 100.0
+    skip = [(max(0, x0), max(0, y0), min(wa, x1), min(ha, y1)) for x0, y0, x1, y1 in skip]
+    skip = [r for r in skip if r[2] > r[0] and r[3] > r[1]]
+    t = VISUAL_PIXEL_THRESHOLD
+    try:
+        import numpy as np  # optional speed-up
+        x = np.frombuffer(da, dtype=np.uint8).reshape(ha, wa, 3).astype(np.int16)
+        y = np.frombuffer(db, dtype=np.uint8).reshape(ha, wa, 3).astype(np.int16)
+
+        def unmatched(p, r):
+            rp = np.pad(r, ((1, 1), (1, 1), (0, 0)), mode="edge")
+            ok = np.zeros((ha, wa), dtype=bool)
+            for dy in (0, 1, 2):
+                for dx in (0, 1, 2):
+                    ok |= np.abs(p - rp[dy:dy + ha, dx:dx + wa]).max(axis=2) <= t
+            return ~ok
+        bad = unmatched(x, y) | unmatched(y, x)
+        for x0, y0, x1, y1 in skip:
+            bad[y0:y1, x0:x1] = False
+        changed = int(bad.sum())
+    except ImportError:
+        g1 = bytearray(max(da[i:i + 3]) // 2 + min(da[i:i + 3]) // 2 for i in range(0, len(da), 3))
+        g2 = bytearray(max(db[i:i + 3]) // 2 + min(db[i:i + 3]) // 2 for i in range(0, len(db), 3))
+        for x0, y0, x1, y1 in skip:            # identical pixels never count as changed
+            for yy in range(y0, y1):
+                g1[yy * wa + x0:yy * wa + x1] = bytes(x1 - x0)
+                g2[yy * wa + x0:yy * wa + x1] = bytes(x1 - x0)
+
+        def unmatched(p, r):
+            out = 0
+            for yy in range(ha):
+                row = yy * wa
+                for xx in range(wa):
+                    v = p[row + xx]
+                    if abs(v - r[row + xx]) <= t:
+                        continue
+                    hit = False
+                    for dy in (-1, 0, 1):
+                        y2 = yy + dy
+                        if 0 <= y2 < ha:
+                            base = y2 * wa
+                            for dx in (-1, 0, 1):
+                                x2 = xx + dx
+                                if 0 <= x2 < wa and abs(v - r[base + x2]) <= t:
+                                    hit = True
+                                    break
+                        if hit:
+                            break
+                    if not hit:
+                        out += 1
+            return out
+        changed = max(unmatched(g1, g2), unmatched(g2, g1))
+    return 100.0 * changed / (wa * ha)
+
+
+def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report, odp_pdf=None,
+                 skip_areas=None):
+    """skip_areas: {1-based page: [(x, y, w, h) as fractions of the slide]} not compared
+    (video/sound frames: their preview picture is not part of the slide design)."""
+    skip_areas = skip_areas or {}
+    if not shutil.which("pdftoppm"):
+        rep.add("warn", "CHECK 3", "skipped: 'pdftoppm' not found (install poppler-utils)")
+        return None
+    try:
+        a = render_pages(lo, odp, workdir, "odp", odp_pdf)
+        b = render_pages(lo, pptx, workdir, "pptx")
+    except Exception as ex:
+        rep.add("warn", "CHECK 3", "skipped: could not render (%s)" % first_line(ex))
+        return None
+    if len(a) != len(b):
+        rep.add("warn", "CHECK 3", "visual: ODP renders %d pages, PPTX %d - compared by content only" % (len(a), len(b)))
+        return False
+    worst, flagged, per, unrendered = 0.0, [], [], []
+    for i, (fa, fb) in enumerate(zip(a, b)):
+        try:
+            if fa is None or fb is None:
+                raise ValueError("page not rendered")
+            ia, ib = _read_ppm(fa), _read_ppm(fb)
+            rects = [(int(x * ia[0]) - 2, int(y * ia[1]) - 2, int((x + w) * ia[0]) + 3, int((y + h) * ia[1]) + 3)
+                     for x, y, w, h in skip_areas.get(i + 1, ())]
+            pct = _diff_pct(ia, ib, rects)
+        except Exception:
+            unrendered.append(i + 1)
+            continue
+        worst = max(worst, pct)
+        per.append("%d: %.2f%%" % (i + 1, pct))
+        if pct > VISUAL_SLIDE_LIMIT_PCT:
+            flagged.append((i + 1, pct))
+    msg = "visual   %d/%d slides look the same when the PPTX is reopened in LibreOffice " \
+          "(max %.2f %% of pixels moved by more than 0.5 mm)" % (len(a) - len(flagged) - len(unrendered),
+                                                               len(a), worst)
+    if unrendered:
+        rep.add("info", "CHECK 3", "slide(s) %s could not be drawn by the PDF renderer, so they were compared "
+                "by content only (CHECK 1 and 2)" % ", ".join(map(str, unrendered)))
+    rep.add("ok" if not flagged else "warn", "CHECK 3", msg)
+    for n, pct in flagged:
+        rep.add("warn", "CHECK 3", "slide %d: %.2f %% of pixels differ by more than 0.5 mm - please look at "
+                "this slide" % (n, pct))
+    rep.add("info", "CHECK 3", "per rendered page: " + ", ".join(per), quiet=True)
+    return not flagged
+
+
+# --------------------------------------------------------------------------- #
+#  One file
+# --------------------------------------------------------------------------- #
+def first_line(ex) -> str:
+    """A one-line, never-empty description of an exception."""
+    for line in str(ex).splitlines():
+        if line.strip():
+            return line.strip()[:200]
+    return type(ex).__name__
+
+
+def _trace_tail() -> str:
+    import traceback
+    lines = [l.rstrip() for l in traceback.format_exc().splitlines() if l.strip()]
+    return " | ".join(lines[-4:])[:600]
+
+
+def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> bool:
+    rep = Report(src)
+    print("\n%s  ->  %s" % (src, dst))
+    work = tempfile.mkdtemp(prefix="odp2pptx_")
+    ok, wrote = True, False
+
+    def publish(path):
+        """Copy a finished PPTX to its destination atomically."""
+        nonlocal wrote
+        shutil.copyfile(path, dst + ".part")
+        os.replace(dst + ".part", dst)
+        wrote = True
+
+    def guarded(label, fn, *args):
+        """Run one check; a failure inside a check is reported, never fatal."""
+        try:
+            return fn(*args)
+        except Exception as ex:
+            rep.add("warn", label, "this check could not run (%s)" % first_line(ex))
+            rep.add("info", label, "details: " + _trace_tail(), quiet=True)
+            return None
+
+    try:
+        odp_path = src
+        if src.lower().endswith(".fodp"):
+            odp_path = lo.convert(src, "odp", os.path.join(work, "odp"))
+        out_dir = os.path.dirname(os.path.abspath(dst))
+        os.makedirs(out_dir, exist_ok=True)
+        if not os.access(out_dir, os.W_OK):
+            raise RuntimeError("cannot write to the folder %s - choose another one with -o "
+                               "(for example: -o ~/Desktop)" % out_dir)
+        try:
+            doc = OdpDoc(odp_path)
+        except (zipfile.BadZipFile, KeyError, ET.ParseError) as ex:
+            raise RuntimeError("this is not a readable .odp presentation (%s). Open it in Impress and "
+                               "save it again as .odp, then retry." % first_line(ex))
+        doc.dir = os.path.dirname(os.path.abspath(src))      # linked pictures are relative to the source
+
+        raw = lo.convert(odp_path, "pptx:Impress MS PowerPoint 2007 XML", os.path.join(work, "lo"))
+        publish(raw)                      # safety net: a PPTX exists even if anything below fails
+        rep.add("ok", "Export", "LibreOffice export done (%s)" % (lo.version or "LibreOffice"))
+        pkg = Package(raw)
+
+        try:
+            oslides = scan_odp(doc)
+            rep.add("ok", "Scan", "%d slides, %d elements found in the ODP" %
+                    (len(oslides), sum(len(s_["elems"]) for s_ in oslides)))
+        except Exception as ex:
+            oslides = []
+            rep.add("warn", "Scan", "the ODP could not be analysed in full (%s); repairs that need it "
+                    "were skipped" % first_line(ex))
+            rep.add("info", "Scan", "details: " + _trace_tail(), quiet=True)
+
+        def scan_and_pair():
+            try:
+                ps = scan_pptx(pkg)
+            except Exception as ex:
+                rep.add("warn", "Scan", "the PPTX could not be analysed in full (%s)" % first_line(ex))
+                rep.add("info", "Scan", "details: " + _trace_tail(), quiet=True)
+                return [], []
+            pr = []
+            for o, p in zip(oslides, ps):
+                try:
+                    pr.append(pair_elements(o["elems"], p["elems"]))
+                except Exception:
+                    pr.append([])
+            return ps, pr
+
+        pslides, pairs = scan_and_pair()
+        has_math = any(o["kind"] == "math" for sl in oslides for o in sl["elems"])
+        odp_pdf = None
+        if (has_math or not opts.no_visual_check) and shutil.which("pdftoppm"):
+            try:
+                odp_pdf = lo.convert(odp_path, "pdf", os.path.join(work, "render_odp"))
+            except Exception:
+                odp_pdf = None
+
+        def safe(label, fn, *args):
+            """Run one repair; if it fails on an unusual file, undo just that repair and carry on."""
+            snap_parts, snap_order = dict(pkg.parts), list(pkg.order)
+            try:
+                fn(*args)
+                for name in pkg.order:
+                    if name.endswith((".xml", ".rels")) and pkg.parts[name] is not snap_parts.get(name):
+                        ET.fromstring(pkg.parts[name])
+            except Exception as ex:          # never lose the whole conversion over one repair
+                pkg.parts, pkg.order = snap_parts, snap_order
+                rep.add("warn", label, "this repair was skipped because of an unexpected structure (%s); "
+                        "the rest of the conversion is unaffected" % first_line(ex))
+                rep.add("info", label, "details: " + _trace_tail(), quiet=True)
+
+        safe("Fonts", fix_fonts, pkg, doc, rep, not opts.no_font_embedding, loc)
+        safe("Tables", fix_table_merged_text, pkg, rep)
+        safe("Paragraphs", fix_paragraph_props, pkg, doc, pairs, rep)
+        safe("Text", fix_text_layout, pkg, loc, rep)
+        safe("Equations", fix_math, pkg, doc, oslides, pairs, rep, odp_pdf, work)
+        safe("Text boxes", fix_autogrow, pkg, doc, pairs, rep)
+        safe("Text wrap", fix_text_wrap, pkg, pairs, rep)
+        safe("Links", fix_hyperlink_color, pkg, rep)
+        safe("Autofit", note_autofit, pkg, rep)
+        safe("Charts", fix_charts, pkg, rep)
+        safe("Pictures", fix_pictures, pkg, doc, pairs, rep)
+        safe("Shapes", fix_shape_geometry, pkg, pairs, rep)
+        safe("Images", fix_linked_images, pkg, doc, rep)
+        safe("Media", fix_media, pkg, doc, oslides, pairs, rep, work)
+        safe("Geometry", fix_geometry, pkg, pairs, rep)
+        # Visual reference: everything except the table line model, which LibreOffice ignores
+        check_parts, check_order = dict(pkg.parts), list(pkg.order)
+        safe("Tables", fix_text_layout, pkg, loc, rep, True)
+        safe("Package", fix_content_types, pkg, rep)
+        table_comp = getattr(pkg, "_layout_stats", {}).get("tables", 0) > 0
+
+        tmp_out = os.path.join(work, "final.pptx")
+        pkg.save(tmp_out)
+        try:                               # the written file must open as a valid package
+            Package(tmp_out)
+            for name in pkg.order:
+                if name.endswith((".xml", ".rels")):
+                    ET.fromstring(pkg.parts[name])
+            publish(tmp_out)
+        except Exception as ex:
+            rep.add("warn", "Repairs", "the repaired file failed a final integrity test (%s); LibreOffice's "
+                    "plain export was kept instead" % first_line(ex))
+            tmp_out = raw
+
+        # ---- the three checks, on the file as written -------------------
+        gap_corr, lifted = getattr(pkg, "gap_corr", {}), getattr(pkg, "lifted", {})
+        pkg = Package(tmp_out)
+        pkg.gap_corr, pkg.lifted = gap_corr, lifted
+        pslides, pairs = scan_and_pair()
+        c1 = guarded("CHECK 1", check_content, doc, oslides, pkg, pslides, pairs, rep)
+        c2 = guarded("CHECK 2", check_geometry, pairs, rep, lifted)
+        if not opts.no_visual_check:
+            visual_src = tmp_out
+            if table_comp and tmp_out != raw:
+                ref = Package(tmp_out)
+                ref.parts, ref.order = check_parts, check_order
+                visual_src = os.path.join(work, "visual_reference.pptx")
+                ref.save(visual_src)
+                rep.add("info", "CHECK 3", "table cells were compared as LibreOffice lays them out; PowerPoint uses "
+                        "another line model for table text, so that one adjustment is left out of this picture "
+                        "comparison - everything else is exactly the delivered file", quiet=True)
+            skip = {}
+            size = doc.slide_size() if oslides else None
+            if size and size[0] and size[1]:
+                pmap = pdf_page_map(oslides)
+                for si_, sl_ in enumerate(oslides):
+                    for o_ in sl_["elems"]:
+                        if o_["kind"] == "media" and o_["geom"] and si_ in pmap:
+                            g_ = o_["geom"]
+                            skip.setdefault(pmap[si_], []).append(
+                                (g_[0] / size[0], g_[1] / size[1], g_[2] / size[0], g_[3] / size[1]))
+            if skip:
+                rep.add("info", "CHECK 3", "video/sound frames were left out of the picture comparison "
+                        "(PowerPoint shows the clip's first frame there)", quiet=True)
+            # boxes whose text is shrunk to fit: LibreOffice re-shrinks them with its own rules when it
+            # reopens a PPTX, PowerPoint uses the stored scale - their area says nothing about the file
+            n_fit = 0
+            if size and size[0] and size[1]:
+                for si_, sp_ in enumerate(pairs):
+                    for o_, p_ in sp_:
+                        if si_ not in pmap or not o_["geom"] or p_["tag"] != "sp":
+                            continue
+                        sp_xml = pkg.text(p_["part"])
+                        span_ = shape_span(sp_xml, p_["id"], "sp")
+                        if span_ and re.search(r'<a:normAutofit\b[^>]*fontScale="(?!100000")',
+                                               sp_xml[span_[0]:span_[1]]):
+                            g_ = o_["geom"]
+                            skip.setdefault(pmap[si_], []).append(
+                                (g_[0] / size[0], g_[1] / size[1], g_[2] / size[0], g_[3] / size[1]))
+                            n_fit += 1
+            if n_fit:
+                rep.add("info", "CHECK 3", "%d box(es) with 'Shrink text on overflow' active were left out of the "
+                        "picture comparison (LibreOffice re-shrinks them on reopening; CHECK 1 still compared "
+                        "their text and spacing)" % n_fit, quiet=True)
+            guarded("CHECK 3", check_visual, lo, odp_path, visual_src, work, rep, odp_pdf, skip)
+        ok = c1 is not False and c2 is not False
+    except Exception as ex:
+        rep.add("fail", "Error", first_line(ex))
+        rep.add("info", "Error", "details: " + _trace_tail(), quiet=True)
+        ok = False
+    finally:
+        report_path = os.path.splitext(dst)[0] + "_conversion_report.txt"
+        try:
+            with open(report_path, "w", encoding="utf-8") as fh:
+                fh.write(rep.text())
+        except OSError:
+            report_path = None
+        if opts.keep_temp:
+            print("   (working folder kept: %s)" % work)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    if not wrote:
+        verdict = "FAILED - no PPTX written"
+    elif rep.count("fail"):
+        verdict = "WRITTEN, BUT %d PROBLEM(S) FOUND - see the report" % rep.count("fail")
+    elif rep.count("warn"):
+        verdict = "DONE - %d warning(s) worth a look" % rep.count("warn")
+    else:
+        verdict = "DONE - all checks passed"
+    print("   => %s%s" % (verdict, "\n      report: %s" % report_path if report_path else ""))
+    return wrote and ok and rep.count("fail") == 0
+
+
+# --------------------------------------------------------------------------- #
+#  Paths & user interaction
+# --------------------------------------------------------------------------- #
+def clean_path(s: str) -> str:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "'\"":
+        s = s[1:-1]
+    if s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlparse(s).path)
+    if not os.path.exists(os.path.expanduser(s)) and "\\ " in s:
+        s = s.replace("\\ ", " ")
+    return os.path.abspath(os.path.expanduser(s))
+
+
+def find_odps(folder: str, recursive: bool):
+    out = []
+    if recursive:
+        for d, _, files in os.walk(folder):
+            out += [os.path.join(d, f) for f in files if f.lower().endswith((".odp", ".fodp"))
+                    and not f.startswith(".~lock")]
+    else:
+        out = [os.path.join(folder, f) for f in os.listdir(folder)
+               if f.lower().endswith((".odp", ".fodp")) and not f.startswith(".~lock")]
+    return sorted(out, key=str.lower)
+
+
+def ask(prompt: str) -> str:
+    try:
+        return input(prompt)
+    except EOFError:
+        return ""
+
+
+def choose_files(path: str, recursive: bool, interactive: bool):
+    if os.path.isfile(path):
+        if not path.lower().endswith((".odp", ".fodp")):
+            print("  %s is not an .odp file - skipped." % path)
+            return []
+        return [path]
+    if os.path.isdir(path):
+        files = find_odps(path, recursive)
+        if not files and not recursive and interactive:
+            if ask("  No .odp files directly in this folder. Search sub-folders too? [y/N] ").strip().lower() == "y":
+                files = find_odps(path, True)
+        if not files:
+            print("  No .odp files found in %s" % path)
+            return []
+        if interactive and len(files) > 1:
+            print("  Found %d presentations:" % len(files))
+            for i, f in enumerate(files, 1):
+                print("   [%d] %s" % (i, os.path.relpath(f, path)))
+            ans = ask("  Press Enter to convert all, or type the numbers to convert (e.g. 1 3): ").strip()
+            if ans:
+                picked = []
+                for tok in re.split(r"[\s,]+", ans):
+                    if "-" in tok:
+                        a, _, b = tok.partition("-")
+                        if a.isdigit() and b.isdigit():
+                            picked += list(range(int(a), int(b) + 1))
+                    elif tok.isdigit():
+                        picked.append(int(tok))
+                files = [files[i - 1] for i in sorted(set(picked)) if 1 <= i <= len(files)]
+        return files
+    print("  Path not found: %s" % path)
+    return []
+
+
+def output_path(src: str, outdir: str | None, yes: bool, interactive: bool, taken: set) -> str:
+    base = os.path.splitext(os.path.basename(src))[0] + ".pptx"
+    dst = os.path.join(outdir or os.path.dirname(src), base)
+    if dst in taken:                      # e.g. talk.odp and talk.fodp in one batch
+        stem, k = os.path.splitext(dst)[0], 2
+        while "%s_%d.pptx" % (stem, k) in taken or os.path.exists("%s_%d.pptx" % (stem, k)):
+            k += 1
+        dst = "%s_%d.pptx" % (stem, k)
+    elif os.path.exists(dst) and not yes:
+        overwrite = interactive and \
+            ask("  %s already exists. Overwrite? [y/N] " % dst).strip().lower() == "y"
+        if not overwrite:
+            stem = os.path.splitext(dst)[0]
+            i = 1
+            while os.path.exists("%s_converted%s.pptx" % (stem, "" if i == 1 else "_%d" % i)):
+                i += 1
+            dst = "%s_converted%s.pptx" % (stem, "" if i == 1 else "_%d" % i)
+    taken.add(dst)
+    return dst
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Convert LibreOffice Impress (.odp) files to PowerPoint (.pptx) "
+                                             "without layout drift, and verify the result.")
+    ap.add_argument("paths", nargs="*", help=".odp file(s) or folder(s); asked interactively if omitted")
+    ap.add_argument("-o", "--outdir", help="folder for the .pptx files (default: next to each .odp)")
+    ap.add_argument("-y", "--yes", action="store_true", help="overwrite existing .pptx files")
+    ap.add_argument("-r", "--recursive", action="store_true", help="also search sub-folders")
+    ap.add_argument("--no-visual-check", action="store_true", help="skip the rendered comparison (CHECK 3)")
+    ap.add_argument("--no-font-embedding", action="store_true", help="do not embed fonts in the PPTX")
+    ap.add_argument("--keep-temp", action="store_true", help="keep the temporary working folder")
+    ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    opts = ap.parse_args(argv)
+
+    print("conversion_ppt.py %s - ODP to PPTX without alignment drift" % __version__)
+    cmd = find_soffice()
+    if not cmd:
+        print("LibreOffice was not found. Install it (e.g. 'sudo apt install libreoffice-impress') and retry.")
+        return 2
+    interactive = sys.stdin.isatty() and not opts.paths
+    if opts.outdir:
+        opts.outdir = clean_path(opts.outdir)
+    work = tempfile.mkdtemp(prefix="odp2pptx_lo_")
+    lo = LibreOffice(cmd, work)
+    loc = FontLocator()
+    if not loc.have_fc:
+        print("note: fontconfig (fc-list) not found - fonts cannot be located for embedding.")
+    total = good = 0
+    taken = set()
+    try:
+        queue = list(opts.paths)
+        while True:
+            if not queue:
+                if not interactive:
+                    if total == 0 and not opts.paths:
+                        ap.print_help()
+                        return 2
+                    break
+                print()
+                ans = ask("Path of an .odp file or a folder (Enter to quit): ").strip()
+                if not ans or ans.lower() in ("q", "quit", "exit"):
+                    break
+                queue = [ans]
+            path = clean_path(queue.pop(0))
+            files = choose_files(path, opts.recursive, interactive)
+            for f in files:
+                dst = output_path(f, opts.outdir, opts.yes, interactive, taken)
+                total += 1
+                if convert_one(f, dst, lo, opts, loc):
+                    good += 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if total:
+        print("\n%d of %d presentation(s) converted with all content and geometry checks passed." % (good, total))
+    return 0 if total and good == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
