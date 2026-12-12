@@ -2288,7 +2288,8 @@ def fix_autogrow(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
 
 
 def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
-    """Every object's box as LibreOffice lays the slides out: {page name: [(x, y, w, h) EMU]}.
+    """Every object's box as LibreOffice lays the slides out: ({page name: [(x, y, w, h) EMU]},
+    {page name: [((x, y, w, h), drawn)]} for the custom shapes in drawing order).
     Read from LibreOffice's SVG export, which formats the text first.  Needed because an
     auto-growing text box is stored with the size it had when the file was last saved (files
     written by scripts or opened with other fonts), while Impress recalculates it on opening."""
@@ -2297,13 +2298,13 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
         s = fh.read()
     root = re.search(r"<svg\b[^>]*>", s)
     if not root:
-        return {}
+        return {}, {}
     vb = re.search(r'viewBox="\s*(-?[\d.]+)[\s,]+(-?[\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)\s*"', root.group(0))
     if not vb or float(vb.group(3)) <= 0:
-        return {}
+        return {}, {}
     unit = 360.0                                   # the SVG counts in 1/100 mm: the view box is the slide
     if slide_w and abs(float(vb.group(3)) * unit - slide_w) > 3600:
-        return {}
+        return {}, {}
     marks = []
     for m in re.finditer(r'<g\b[^>]*\bclass="Page"[^>]*>', s):
         nm = re.search(r'\booo:name="([^"]*)"', m.group(0))
@@ -2312,10 +2313,22 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
     marks.append((len(s), None))
     num = r'"(-?[\d.]+)"'
     box_re = re.compile(r'<rect class="BoundingBox"[^>]*?\sx=%s\s+y=%s\s+width=%s\s+height=%s' % (num, num, num, num))
-    out = {}
+    out, custom = {}, {}
+    shape_re = re.compile(r'<g\b[^>]*\bclass="(?:com\.sun\.star\.drawing\.)?CustomShape"[^>]*>')
+    any_g = re.compile(r'<g\b[^>]*\bclass="')
+    drawn_re = re.compile(r'<(?:path|polygon|polyline|ellipse|circle|line|image|use)\b|<rect\b(?![^>]*BoundingBox)')
     for (a, name), (b, _) in zip(marks, marks[1:]):
         out[name] = [tuple(float(v) * unit for v in m.groups()) for m in box_re.finditer(s, a, b)]
-    return out
+        # custom shapes in drawing order: their box and whether LibreOffice drew any outline/fill
+        lst = []
+        for m in shape_re.finditer(s, a, b):
+            nxt = any_g.search(s, m.end(), b)
+            seg = s[m.end():nxt.start() if nxt else b]
+            bb = box_re.search(seg)
+            if bb:
+                lst.append((tuple(float(v) * unit for v in bb.groups()), bool(drawn_re.search(seg))))
+        custom[name] = lst
+    return out, custom
 
 
 def unescape_xml(v: str) -> str:
@@ -2515,6 +2528,61 @@ def compare_footers(doc: OdpDoc, oslides, pkg: Package):
                 probs.append("slide %d: the %s%s is missing" % (
                     si + 1, FOOTER_WORD[ph], " ('%s')" % val if isinstance(val, str) else ""))
     return ok, n, probs
+
+
+# A custom shape stored with only a type name (no outline), whose type this LibreOffice has no
+# built-in definition for, is drawn as nothing but its text in Impress; LibreOffice's export then
+# guesses an outline (a rectangle, a pie ...).  Seen in files written by scripts.
+EMPTY_GEOM = ('<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/>'
+              '<a:pathLst/></a:custGeom>')
+
+
+def fix_undrawn_shapes(pkg: Package, doc: OdpDoc, oslides, pairs_by_slide, custom, rep: Report):
+    done = []
+    tol = 3 * 360.0
+    for si, (sl, slide_pairs) in enumerate(zip(oslides, pairs_by_slide)):
+        page = sl.get("page")
+        lst = custom.get(ga(page, "draw", "name")) if page is not None else None
+        if not lst:
+            continue
+        cs = []
+
+        def walk(el):
+            for ch in el:
+                if ch.tag == q("presentation", "notes"):
+                    continue
+                if ch.tag == q("draw", "custom-shape"):
+                    cs.append(ch)
+                walk(ch)
+        walk(page)
+        if len(cs) != len(lst):
+            continue                      # not sure which is which: change nothing on this slide
+        drawn = {id(el): (bb, d) for el, (bb, d) in zip(cs, lst)}
+        for o, p in slide_pairs:
+            if o["kind"] != "shape" or p["tag"] != "sp" or id(o["el"]) not in drawn or not o["geom"]:
+                continue
+            eg = o["el"].find(q("draw", "enhanced-geometry"))
+            if eg is None or ga(eg, "draw", "enhanced-path") or not ga(eg, "draw", "type"):
+                continue
+            bb, d = drawn[id(o["el"])]
+            x, y, w, h = o["geom"][:4]
+            if d or not (bb[0] >= x - tol and bb[1] >= y - tol and bb[0] + bb[2] <= x + w + tol
+                         and bb[1] + bb[3] <= y + h + tol):
+                continue                  # drawn, or its text box is not inside it: leave it
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            g = re.search(r"<a:prstGeom\b.*?</a:prstGeom>|<a:prstGeom\b[^>]*/>|<a:custGeom>.*?</a:custGeom>", blk, re.S)
+            if not g or g.group(0) == EMPTY_GEOM:
+                continue
+            blk = blk[:g.start()] + EMPTY_GEOM + blk[g.end():]
+            pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+            done.append("slide %d '%s' (%s)" % (si + 1, o["name"] or p["name"], ga(eg, "draw", "type")))
+    if done:
+        rep.add("ok", "Shapes", "%d shape(s) whose type Impress cannot draw (it shows only their text) no longer get "
+                "an outline LibreOffice guessed: %s" % (len(done), "; ".join(done)))
 
 
 # LibreOffice 6.4 writes a table cell's vertical alignment only on the cell's text body, which
@@ -5477,10 +5545,12 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
             return ps, pr
 
         pslides, pairs = scan_and_pair()
+        layout_custom = {}
         if any(o["kind"] in ("text", "shape") for sl in oslides for o in sl["elems"]):
             try:                           # sizes of auto-growing boxes as Impress shows them
                 sz = doc.slide_size()
-                apply_layout_boxes(doc, oslides, odp_layout_boxes(lo, odp_path, work, sz[0] if sz else None), rep)
+                layout_boxes, layout_custom = odp_layout_boxes(lo, odp_path, work, sz[0] if sz else None)
+                apply_layout_boxes(doc, oslides, layout_boxes, rep)
             except Exception as ex:
                 rep.add("info", "Text boxes", "the laid-out size of auto-growing text boxes could not be read "
                         "(%s); their stored size was used" % first_line(ex), quiet=True)
@@ -5522,6 +5592,7 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         safe("Pictures", fix_pictures, pkg, doc, pairs, rep)
         safe("Colours", fix_theme_colors, pkg, doc, pairs, rep)
         safe("Shapes", fix_shape_geometry, pkg, pairs, rep)
+        safe("Shapes", fix_undrawn_shapes, pkg, doc, oslides, pairs, layout_custom, rep)
         safe("Images", fix_linked_images, pkg, doc, rep)
         safe("Media", fix_media, pkg, doc, oslides, pairs, rep, work)
         safe("Animations", fix_animations, pkg, doc, oslides, pairs, rep)
