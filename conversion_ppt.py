@@ -927,7 +927,8 @@ def scan_pptx_slide(pkg: Package, part: str):
             ph = nvpr.find(q("p", "ph")) if nvpr is not None else None
             rec = {"tag": tag, "id": int(c.get("id", "0")) if c is not None else 0,
                    "name": c.get("name", "") if c is not None else "", "part": part,
-                   "depth": depth, "el": el, "ph": ph is not None, "text": "", "math": False}
+                   "depth": depth, "el": el, "ph": ph is not None, "text": "", "math": False,
+                   "phtype": ph.get("type") if ph is not None else None}
             xf = _xfrm(el, tag)
             if xf is None and ph is not None:
                 xf = ph_geom.get((ph.get("type", "obj"), ph.get("idx", "")))
@@ -1035,8 +1036,11 @@ def scan_pptx(pkg: Package):
 
 
 def pair_elements(odp_elems, pptx_elems):
-    a = [PPTX_CLASS.get(e["kind"], "other") for e in odp_elems]
-    b = [e["cls"] for e in pptx_elems]
+    # footer / date / slide-number / header placeholders only ever pair with each other, wherever they
+    # stand in the drawing order (they come from the master in Impress)
+    a = ["ftr" if e.get("pclass") in ("footer", "date-time", "page-number", "header")
+         else PPTX_CLASS.get(e["kind"], "other") for e in odp_elems]
+    b = ["ftr" if e.get("phtype") in ("dt", "ftr", "sldNum", "hdr") else e["cls"] for e in pptx_elems]
     pairs = []
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     for op, i1, i2, j1, j2 in sm.get_opcodes():
@@ -2176,8 +2180,30 @@ def crop_png(pdf: str, page: int, geom, workdir: str, dpi=300) -> bytes | None:
         return fh.read()
 
 
+# LibreOffice writes equation accents as spacing characters (^, ~, ´ ...); Word and PowerPoint write the
+# combining marks, which they size and place over the accented letters.
+MATH_ACCENTS = {"^": "\u0302", "\u02c6": "\u0302", "~": "\u0303", "\u02dc": "\u0303", "\u00b4": "\u0301",
+                "`": "\u0300", "\u00af": "\u0305", "\u02c9": "\u0305", "\u02d8": "\u0306", "\u02c7": "\u030c",
+                "\u02da": "\u030a", "\u00a8": "\u0308", "\u02d9": "\u0307"}
+
+
+def _fix_accents(xml: str):
+    """(xml, count) with the accent characters of <m:acc> equations as combining marks."""
+    n = 0
+
+    def sub(m):
+        nonlocal n
+        ch = unescape_xml(m.group(2))
+        if ch not in MATH_ACCENTS:
+            return m.group(0)
+        n += 1
+        return m.group(1) + MATH_ACCENTS[ch] + m.group(3)
+    xml = re.sub(r'(<m:accPr>(?:(?!</m:accPr>).)*?<m:chr\s+m:val=")([^"]*)("\s*/>)', sub, xml, flags=re.S)
+    return xml, n
+
+
 def fix_math(pkg: Package, doc: OdpDoc, oslides, pairs_by_slide, rep: Report, odp_pdf, workdir):
-    done = fallbacks = 0
+    done = fallbacks = accents = 0
     pages = pdf_page_map(oslides)
     for si, slide_pairs in enumerate(pairs_by_slide):
         for o, p in slide_pairs:
@@ -2211,6 +2237,8 @@ def fix_math(pkg: Package, doc: OdpDoc, oslides, pairs_by_slide, rep: Report, od
                     inner = rpr + inner
                 return "<m:r>" + inner + "</m:r>"
             new = re.sub(r"<m:r>(.*?)</m:r>", add_rpr, new, flags=re.S)
+            new, k = _fix_accents(new)
+            accents += k
             if new != blk:
                 s = s[:span[0]] + new + s[span[1]:]
                 span = (span[0], span[0] + len(new))
@@ -2241,7 +2269,9 @@ def fix_math(pkg: Package, doc: OdpDoc, oslides, pairs_by_slide, rep: Report, od
             pkg.set_text(part, s)
     if done:
         rep.add("ok", "Equations", "%d equation(s) stay editable PowerPoint equations, sized as in Impress "
-                "(PowerPoint would otherwise draw them at 18 pt)" % done)
+                "(PowerPoint would otherwise draw them at 18 pt)%s" % (
+                    done, "; %d accent mark(s) (hat, tilde, dot ...) written the way PowerPoint places them over "
+                    "the letter" % accents if accents else ""))
     if fallbacks:
         rep.add("info", "Equations", "%d equation(s) also carry a picture for LibreOffice, which cannot read "
                 "PowerPoint equations back (edit equations in the .odp on Linux)" % fallbacks)
@@ -2505,6 +2535,46 @@ def fix_footers(pkg: Package, doc: OdpDoc, oslides, rep: Report):
         n_sl = len({a.split(" ")[1] for a in added})
         rep.add("ok", "Footers", "%d footer field(s) put back on %d slide(s) (LibreOffice left out the footer "
                 "text, date or slide number that Impress shows there)" % (len(added), n_sl))
+    moved = 0
+    for part in pkg.slide_parts():
+        s = pkg.text(part)
+        s2 = _footers_to_back(s)
+        if s2 != s:
+            pkg.set_text(part, s2)
+            moved += 1
+    if moved:
+        rep.add("ok", "Footers", "footer text, date and slide number drawn behind the slide's own content on %d "
+                "slide(s), as Impress draws them (PowerPoint would draw them on top of anything covering "
+                "them)" % moved)
+
+
+_FOOTER_SP_RE = re.compile(r'<p:sp\b[^>]*>(?:(?!<p:sp\b).)*?<p:ph\b[^>]*\btype="(?:dt|ftr|sldNum)"'
+                           r'(?:(?!<p:sp\b).)*?</p:sp>', re.S)
+
+
+def _footers_to_back(s: str) -> str:
+    """Slide XML with its date / footer / slide-number placeholders first in the shape tree, i.e. behind
+    every other shape (Impress draws them on the master page, below the slide's content)."""
+    t = s.find("<p:spTree>")
+    if t < 0:
+        return s
+    g = re.compile(r"<p:grpSpPr\b[^>]*/>|</p:grpSpPr>").search(s, t)
+    if not g:
+        return s
+    blocks = []
+    for m in _FOOTER_SP_RE.finditer(s, g.end()):
+        before = s[:m.start()]
+        if len(re.findall(r"<p:grpSp[\s>]", before)) != before.count("</p:grpSp>"):
+            continue                                   # inside a group: leave it alone
+        blocks.append(m)
+    if not blocks:
+        return s
+    out, last = [], g.end()
+    for m in blocks:
+        out.append(s[last:m.start()])
+        last = m.end()
+    out.append(s[last:])
+    return s[:g.end()] + "".join(m.group(0) for m in blocks) + "".join(out)
 
 
 def compare_footers(doc: OdpDoc, oslides, pkg: Package):
@@ -2738,7 +2808,8 @@ def fix_theme_colors(pkg: Package, doc: OdpDoc, pairs, rep: Report):
     for sl in pairs:
         by_part = {}
         for o, p in sl:
-            if p["tag"] in ("sp", "cxnSp") and o["kind"] in ("shape", "text", "line", "connector", "frame"):
+            if p["tag"] in ("sp", "cxnSp", "pic") and o["kind"] in ("shape", "text", "line", "connector", "frame",
+                                                                    "image", "media"):
                 by_part.setdefault(p["part"], []).append((o, p))
         for part, lst in by_part.items():
             cols = theme_colors(pkg, part)
@@ -2775,9 +2846,87 @@ def fix_theme_colors(pkg: Package, doc: OdpDoc, pairs, rep: Report):
                     n += 1
             if xml != orig:
                 pkg.set_text(part, xml)
-    if n:
-        rep.add("ok", "Colours", "%d shape(s) carried an outdated theme-colour link: they now have the colour "
-                "Impress shows (LibreOffice's export would have used the theme colour)" % n)
+    n_cells = 0
+    for sl in pairs:
+        for o, p in sl:
+            if o["kind"] != "table" or p["tag"] != "graphicFrame" or o.get("table") is None:
+                continue
+            cols = theme_colors(pkg, p["part"])
+            if not cols:
+                continue
+            fills = odp_cell_fills(doc, o["table"])
+            xml = pkg.text(p["part"])
+            span = shape_span(xml, p["id"], "graphicFrame")
+            if not span:
+                continue
+            seg = xml[span[0]:span[1]]
+            out, last, r = [], 0, -1
+            for mrow in re.finditer(r"<a:tr\b[^>]*>.*?</a:tr>", seg, re.S):
+                r += 1
+                row = mrow.group(0)
+                parts_, lr = [], 0
+                for ci, mc in enumerate(re.finditer(r"<a:tc\b[^>]*(?<!/)>.*?</a:tc>", row, re.S)):
+                    want = fills.get((r, ci))
+                    tc = mc.group(0)
+                    tp = re.search(r"<a:tcPr\b[^>]*>(.*?)</a:tcPr>", tc, re.S)
+                    if not want or not tp or "<a:schemeClr" not in tp.group(1):
+                        continue
+                    inner = tp.group(1)
+                    cut = min([k for k in (inner.find("<a:solidFill>"),) if k >= 0] or [-1])
+                    if cut < 0:
+                        continue
+                    head, c1 = _fix_scheme_in(inner[cut:], want, cols)
+                    if not c1:
+                        continue
+                    tc2 = tc[:tp.start(1)] + inner[:cut] + head + tc[tp.end(1):]
+                    parts_.append(row[lr:mc.start()] + tc2)
+                    lr = mc.end()
+                    n_cells += 1
+                if parts_:
+                    out.append(seg[last:mrow.start()] + "".join(parts_) + row[lr:])
+                    last = mrow.end()
+            if out:
+                seg2 = "".join(out) + seg[last:]
+                pkg.set_text(p["part"], xml[:span[0]] + seg2 + xml[span[1]:])
+    if n or n_cells:
+        rep.add("ok", "Colours", "%s carried an outdated theme-colour link: they now have the colour Impress "
+                "shows (LibreOffice's export would have used the theme colour)" % " and ".join(
+                    x for x in ("%d object(s)" % n if n else "", "%d table cell(s)" % n_cells if n_cells else "") if x))
+
+
+def odp_cell_fills(doc: OdpDoc, tbl):
+    """{(row, col): (r, g, b)} for table cells with a solid fill colour of their own."""
+    def fill_of(name):
+        seen = set()
+        while name and name not in seen:
+            seen.add(name)
+            st = doc.st.get(("table-cell", name))
+            if st is None:
+                return None
+            for pr in st:
+                if local(pr.tag) == "graphic-properties":
+                    if (ga(pr, "draw", "fill") or "solid") == "none":
+                        return None
+                    v = ga(pr, "draw", "fill-color")
+                    if v:
+                        return _hex_rgb(v)
+            name = ga(st, "style", "parent-style-name")
+        return None
+    out, r = {}, 0
+    for row in tbl.iter(q("table", "table-row")):
+        rrep = min(_int(ga(row, "table", "number-rows-repeated")), 500)
+        dflt = ga(row, "table", "default-cell-style-name")
+        cells = [c for c in row if c.tag in (q("table", "table-cell"), q("table", "covered-table-cell"))]
+        for _ in range(rrep):
+            c = 0
+            for cell in cells:
+                rgb = fill_of(ga(cell, "table", "style-name") or dflt)
+                for _ in range(min(_int(ga(cell, "table", "number-columns-repeated")), 500)):
+                    if rgb:
+                        out[(r, c)] = rgb
+                    c += 1
+            r += 1
+    return out
 
 
 
@@ -2806,10 +2955,135 @@ def fix_text_wrap(pkg: Package, pairs_by_slide, rep: Report):
                 "(PowerPoint would wrap it inside the outline)" % done)
 
 
-def fix_hyperlink_color(pkg: Package, rep: Report):
-    """Linked text keeps its own colour (Impress does not recolour links; PowerPoint would make them blue)."""
+# Impress paints a link in the 'unvisited link' application colour (dark blue by default) unless the
+# linked words or their paragraph carry a colour of their own; colours that only come from a style
+# (shape style, placeholder style, default) do not count.  Measured on LibreOffice 6.4, 7.3, 24.2, 26.8.
+LINK_AUTO_RGB = "000080"
+
+
+def _own_text_color(doc: OdpDoc, family: str, name):
+    """'auto', 'set' or None: the colour one automatic style gives its text by itself."""
+    s = doc.st.get((family, name)) if name else None
+    if s is None:
+        return None
+    for pr in s.findall(q("style", "text-properties")):
+        if ga(pr, "style", "use-window-font-color") == "true":
+            return "auto"
+        if ga(pr, "fo", "color"):
+            return "set"
+    return None
+
+
+def odp_text_links(doc: OdpDoc, el):
+    """[(href, auto)] for the text hyperlinks of one element in document order; auto = True when
+    Impress shows the link in its link colour instead of a colour of the text."""
+    parent = {c: p for p in el.iter() for c in p}
+    out = []
+    for a in el.iter(q("text", "a")):
+        state = _own_text_color(doc, "text", ga(a, "text", "style-name"))
+        if state is None:
+            for sp in a.iter(q("text", "span")):
+                state = _own_text_color(doc, "text", ga(sp, "text", "style-name"))
+                break
+        e = parent.get(a)
+        while state is None and e is not None:
+            if e.tag == q("text", "span"):
+                state = _own_text_color(doc, "text", ga(e, "text", "style-name"))
+            elif e.tag in (q("text", "p"), q("text", "h")):
+                state = _own_text_color(doc, "paragraph", ga(e, "text", "style-name"))
+                break
+            e = parent.get(e)
+        out.append((ga(a, "xlink", "href") or "", state != "set"))
+    return out
+
+
+def _link_key(href: str) -> str:
+    """Comparable form of a link target ('#' for a jump inside the presentation)."""
+    h = (href or "").strip()
+    if not h or h.startswith("#"):
+        return "#"
+    try:
+        h = urllib.parse.unquote(h)
+    except Exception:
+        pass
+    return h.rstrip("/").lower()
+
+
+def pptx_text_links(pkg: Package, part: str, seg: str):
+    """[(match of the run's <a:rPr>, link key)] for the text hyperlinks inside one shape's XML."""
+    rels = {r[0]: r for r in pkg.rels(part)}
+    out = []
+    for m in re.finditer(r"<a:rPr\b[^>]*>(?:(?!</a:rPr>).)*?</a:rPr>", seg, re.S):
+        h = re.search(r'<a:hlinkClick\b([^>]*)', m.group(0))
+        if not h:
+            continue
+        rid = re.search(r'\br:id="([^"]*)"', h.group(1))
+        act = re.search(r'\baction="([^"]*)"', h.group(1))
+        rel = rels.get(rid.group(1)) if rid else None
+        if (act and "hlinksldjump" in act.group(1)) or (rel and rel[3] != "External"):
+            key = "#"
+        else:
+            key = _link_key(rel[2] if rel else "")
+        out.append((m, key))
+    return out
+
+
+def _set_run_fill(rpr: str, rgb: str) -> str:
+    """The run properties with a solid text colour (an existing text fill is replaced)."""
+    fill = '<a:solidFill><a:srgbClr val="%s"/></a:solidFill>' % rgb
+    head = rpr.find(">") + 1
+    body = rpr[head:]
+    ln = re.match(r"\s*<a:ln\b(?:[^>]*/>|.*?</a:ln>)", body, re.S)
+    k = ln.end() if ln else 0
+    m = re.match(r"\s*<a:(solidFill|gradFill|pattFill|noFill|grpFill|blipFill)\b(?:[^>]*/>|.*?</a:\1>)",
+                 body[k:], re.S)
+    body = body[:k] + fill + (body[k + m.end():] if m else body[k:])
+    return rpr[:head] + body
+
+
+def _link_plan(doc: OdpDoc, o, keys):
+    """For each PPTX link key of an element: True/False (Impress link colour or not) or None (unknown)."""
+    links = odp_text_links(doc, o["el"])
+    if not links:
+        return [None] * len(keys)
+    flags = {}
+    for href, auto in links:
+        flags.setdefault(_link_key(href), set()).add(auto)
+    if [_link_key(h) for h, _ in links] == keys:
+        return [a for _, a in links]
+    return [next(iter(flags[k])) if len(flags.get(k, ())) == 1 else None for k in keys]
+
+
+def fix_hyperlink_color(pkg: Package, rep: Report, doc: OdpDoc = None, pairs=None):
+    """Linked text gets the colour Impress shows: its own colour, or Impress' link colour (dark blue)
+    when the text has no colour of its own. PowerPoint would paint every link in the theme's link colour."""
     ext = ('<a:extLst><a:ext uri="{A12FA001-AC4F-418D-AE19-62706E023703}"><ahyp:hlinkClr xmlns:ahyp='
            '"http://schemas.microsoft.com/office/drawing/2018/hyperlinkcolor" val="tx"/></a:ext></a:extLst>')
+    blue = 0
+    for sl in pairs or []:
+        for o, p in sl:
+            if p["tag"] not in ("sp", "graphicFrame") or o["kind"] in ("group", "image", "media", "chart", "math"):
+                continue
+            xml = pkg.text(p["part"])
+            span = shape_span(xml, p["id"], p["tag"])
+            if not span:
+                continue
+            seg = xml[span[0]:span[1]]
+            found = pptx_text_links(pkg, p["part"], seg)
+            if not found:
+                continue
+            plan = _link_plan(doc, o, [k for _, k in found])
+            out, last, n = [], 0, 0
+            for (m, _), auto in zip(found, plan):
+                if auto:
+                    out.append(seg[last:m.start()])
+                    out.append(_set_run_fill(m.group(0), LINK_AUTO_RGB))
+                    last = m.end()
+                    n += 1
+            if n:
+                out.append(seg[last:])
+                pkg.set_text(p["part"], xml[:span[0]] + "".join(out) + xml[span[1]:])
+                blue += n
     done = 0
     for part in pkg.slide_parts():
         s = pkg.text(part)
@@ -2824,8 +3098,10 @@ def fix_hyperlink_color(pkg: Package, rep: Report):
         if s2 != s:
             pkg.set_text(part, s2)
     if done:
-        rep.add("ok", "Links", "%d hyperlink(s) keep the text colour they have in Impress (PowerPoint always "
-                "underlines linked text; Impress does not)" % done)
+        msg = "%d hyperlink(s) keep the colour they have in Impress" % done
+        if blue:
+            msg += " (%d of them dark blue, as Impress shows links whose text has no colour of its own)" % blue
+        rep.add("ok", "Links", msg + "; PowerPoint always underlines linked text, Impress does not")
 
 
 _RPR_AFTER_HIGHLIGHT = ("<a:uLnTx", "<a:uLn>", "<a:uLn ", "<a:uFillTx", "<a:uFill>", "<a:latin", "<a:ea ",
@@ -3923,6 +4199,29 @@ def fix_empty_chart(xml: str):
     return xml[:pos] + '<c:pieChart><c:varyColors val="0"/><c:firstSliceAng val="0"/></c:pieChart>' + xml[pos:]
 
 
+def fix_chart_styles(pkg: Package, rep: Report):
+    """LibreOffice 26.x writes chart style parts (ppt/charts/styleN.xml) that break the Office schema:
+    colours inside the style references in the chart-style namespace instead of DrawingML's, and
+    children inside <cs:dataPointMarkerLayout>, which must be empty. Both are rewritten the valid way;
+    nothing visible changes."""
+    n = 0
+    for name in list(pkg.parts):
+        if not re.match(r"ppt/charts/style\d+\.xml$", name):
+            continue
+        s = pkg.text(name)
+        s2 = re.sub(r"<(/?)cs:(schemeClr|srgbClr|sysClr|prstClr|hslClr|scrgbClr)\b", r"<\1a:\2", s)
+        s2 = re.sub(r"<cs:dataPointMarkerLayout\b([^>]*?)(?<!/)>.*?</cs:dataPointMarkerLayout>",
+                    r"<cs:dataPointMarkerLayout\1/>", s2, flags=re.S)
+        if s2 != s:
+            if 'xmlns:a="' not in s2[:s2.find(">")]:
+                s2 = re.sub(r"<cs:chartStyle\b", '<cs:chartStyle xmlns:a="%s"' % NS["a"], s2, count=1)
+            pkg.set_text(name, s2)
+            n += 1
+    if n:
+        rep.add("ok", "Charts", "style information of %d chart(s) rewritten in the form PowerPoint expects "
+                "(LibreOffice's version breaks the file format rules; PowerPoint may offer to repair the file)" % n)
+
+
 def fix_charts(pkg: Package, rep: Report):
     done, skipped, empty = 0, [], 0
     for part in list(pkg.order):
@@ -4877,6 +5176,298 @@ def _pptx_para_values(p_el):
     return vals
 
 
+# --------------------------------------------------------------------------- #
+#  Lists: bullet / number of each paragraph (CHECK 1)
+# --------------------------------------------------------------------------- #
+# Glyphs that look the same for a reader, so that LibreOffice's mapping of OpenSymbol bullets to the
+# Symbol / Wingdings fonts PowerPoint has is not reported as a change.
+_BULLET_LOOK = {}
+for _cls, _chars in (("dot", "•∙·"), ("circle", "●⚫⬤"), ("ring", "○◦⚪"),
+                     ("square", "■◼⬛"), ("small square", "▪◾"),
+                     ("box", "□◻☐❏❑"), ("dash", "–−-—‒"),
+                     ("arrow", "➢➤►▶→➔➜"), ("tick", "✔✓"),
+                     ("diamond", "❖◆♦"), ("star", "★☆✶")):
+    for _c in _chars:
+        _BULLET_LOOK[_c] = _cls
+# what the private-use characters of the classic symbol fonts show
+_SYMBOL_FONT_CHARS = {
+    "symbol": {0xB7: "•", 0x2D: "−", 0xAE: "→", 0xA8: "♦", 0xB0: "°"},
+    "wingdings": {0x6C: "●", 0x6E: "■", 0xA7: "▪", 0xD8: "➢", 0x76: "❖",
+                  0xFC: "✔", 0x71: "❑", 0xA8: "◻", 0x9F: "•", 0x77: "♦",
+                  0xE0: "→", 0xE8: "➔", 0xAB: "★", 0x6F: "□", 0xA1: "○"},
+}
+_NUM_FORMATS = {"1": "arabic", "a": "alphaLc", "A": "alphaUc", "i": "romanLc", "I": "romanUc"}
+_NUM_PUNCT = {("", "."): "Period", ("", ")"): "ParenR", ("(", ")"): "ParenBoth", ("", ""): "Plain"}
+
+
+def _num_label(t):
+    """'1.', 'a)', '(i)' ... for a PowerPoint numbering type such as 'arabicPeriod'."""
+    for base, first in (("arabic", "1"), ("alphaLc", "a"), ("alphaUc", "A"), ("romanLc", "i"), ("romanUc", "I")):
+        if (t or "").startswith(base):
+            rest = t[len(base):]
+            return {"Period": first + ".", "ParenR": first + ")", "ParenBoth": "(" + first + ")",
+                    "Plain": first}.get(rest, t)
+    return t or "?"
+
+
+def _bullet_look(ch, font=None):
+    """A comparable name for what a bullet character shows, or None if unknown."""
+    if not ch:
+        return None
+    c = ch[0]
+    o = ord(c)
+    f = (font or "").lower()
+    if 0xF000 <= o <= 0xF0FF or f in ("symbol", "wingdings"):
+        table = _SYMBOL_FONT_CHARS.get("wingdings" if f.startswith("wingdings") else f, {})
+        c = table.get(o & 0xFF, c if o < 0xF000 else None)
+        if c is None:
+            return None
+    return _BULLET_LOOK.get(c, c)
+
+
+def odp_para_bullet(doc: OdpDoc, shape_el, p_el, parent):
+    """What Impress shows in front of one paragraph: None (nothing), a dict
+    {'kind': 'char'|'num'|'image', 'char', 'num', 'size' (% or None), 'color' (hex or None)},
+    or 'unknown'."""
+    e, item, lists = parent.get(p_el), None, []
+    while e is not None and e is not shape_el:
+        if e.tag == q("text", "list-header") and item is None:
+            return None
+        if e.tag == q("text", "list-item") and item is None:
+            item = e
+        if e.tag == q("text", "list"):
+            lists.append(e)
+        e = parent.get(e)
+    if item is None or not lists:
+        return None
+    level = len(lists)
+    names = [ga(item, "text", "style-override")] + [ga(lst, "text", "style-name") for lst in lists]
+    lstyle = None
+    for name in names:
+        if name:
+            for root in (doc.content, doc.styles):
+                if root is None:
+                    continue
+                for ls in root.iter(q("text", "list-style")):
+                    if ga(ls, "style", "name") == name:
+                        lstyle = ls
+                        break
+                if lstyle is not None:
+                    break
+        if lstyle is not None:
+            break
+    if lstyle is None:                       # placeholder text: the outline style's own list style
+        name, seen = ga(shape_el, "presentation", "style-name"), set()
+        while name and name not in seen and lstyle is None:
+            seen.add(name)
+            st = doc.st.get(("presentation", name))
+            if st is None:
+                break
+            lstyle = st.find(".//" + q("text", "list-style"))
+            name = ga(st, "style", "parent-style-name")
+    if lstyle is None:
+        return "unknown"
+    lvl = None
+    for c in lstyle:
+        if ga(c, "text", "level") == str(level):
+            lvl = c
+            break
+    if lvl is None:
+        return "unknown"
+    tp = lvl.find(q("style", "text-properties"))
+    size = color = None
+    if tp is not None:
+        fs = ga(tp, "fo", "font-size") or ""
+        if fs.endswith("%"):
+            try:
+                size = float(fs[:-1])
+            except ValueError:
+                size = None
+        if ga(tp, "style", "use-window-font-color") != "true":
+            color = (ga(tp, "fo", "color") or "").lstrip("#").upper() or None
+    kind = local(lvl.tag)
+    if kind == "list-level-style-bullet":
+        ch = ga(lvl, "text", "bullet-char") or ""
+        if not ch.strip():
+            return None
+        return {"kind": "char", "char": ch, "num": None, "size": size, "color": color}
+    if kind == "list-level-style-number":
+        fmt = ga(lvl, "style", "num-format")
+        if not fmt:
+            return None
+        punct = _NUM_PUNCT.get((ga(lvl, "style", "num-prefix") or "", ga(lvl, "style", "num-suffix") or ""))
+        base = _NUM_FORMATS.get(fmt)
+        return {"kind": "num", "char": None, "num": (base + punct) if base and punct else "other",
+                "size": size, "color": color}
+    if kind == "list-level-style-image":
+        return {"kind": "image", "char": None, "num": None, "size": None, "color": None}
+    return "unknown"
+
+
+_BU_KIND = {"buNone": None, "buChar": "char", "buAutoNum": "num", "buBlip": "image"}
+
+
+def _bu_props(ppr):
+    """Bullet properties set directly in one <a:pPr> / <a:lvlNpPr> element."""
+    d = {}
+    if ppr is None:
+        return d
+    for c in ppr:
+        t = local(c.tag)
+        if t in _BU_KIND:
+            d["kind"] = _BU_KIND[t]
+            d["char"] = c.get("char")
+            d["num"] = c.get("type")
+        elif t == "buSzPct":
+            v = (c.get("val") or "").rstrip("%")
+            try:
+                d["size"] = float(v) / (1 if (c.get("val") or "").endswith("%") else 1000.0)
+            except ValueError:
+                pass
+        elif t in ("buSzTx", "buSzPts"):
+            d["size"] = None
+        elif t == "buClr":
+            s = c.find(q("a", "srgbClr"))
+            d["color"] = s.get("val", "").upper() if s is not None else "other"
+        elif t == "buClrTx":
+            d["color"] = None
+        elif t == "buFont":
+            d["font"] = c.get("typeface")
+        elif t == "buFontTx":
+            d["font"] = None
+    return d
+
+
+class PptxListStyles:
+    """PowerPoint's inheritance of paragraph bullets: paragraph, shape, layout placeholder, master
+    placeholder, master text styles, presentation defaults."""
+
+    def __init__(self, pkg: Package):
+        self.pkg = pkg
+        self.roots = {}
+        try:
+            pres = ET.fromstring(pkg.parts["ppt/presentation.xml"])
+            self.default = pres.find(q("p", "defaultTextStyle"))
+        except Exception:
+            self.default = None
+
+    def _root(self, part):
+        if part not in self.roots:
+            try:
+                self.roots[part] = ET.fromstring(self.pkg.parts[part])
+            except Exception:
+                self.roots[part] = None
+        return self.roots[part]
+
+    @staticmethod
+    def _lvl(lst, level):
+        return lst.find(q("a", "lvl%dpPr" % (level + 1))) if lst is not None else None
+
+    @staticmethod
+    def _ph_shape(root, ph):
+        if root is None:
+            return None
+        typ, idx = ph.get("type", "obj"), ph.get("idx")
+        title = typ in ("title", "ctrTitle")
+        best = None
+        for sp in root.iter(q("p", "sp")):
+            p2 = sp.find(".//" + q("p", "ph"))
+            if p2 is None:
+                continue
+            t2 = p2.get("type", "obj")
+            if idx is not None and p2.get("idx") == idx and not title:
+                return sp
+            if t2 == typ or (title and t2 in ("title", "ctrTitle")) or \
+                    (not title and typ in ("obj", "body", "subTitle") and t2 in ("obj", "body")):
+                best = best if best is not None else sp
+        return best
+
+    def chain(self, slide_part, sp_el, level):
+        """The <a:lvlNpPr> elements that give a paragraph of this shape its bullet, nearest first."""
+        out = []
+        tb = sp_el.find(q("p", "txBody"))
+        out.append(self._lvl(tb.find(q("a", "lstStyle")) if tb is not None else None, level))
+        ph = sp_el.find(".//" + q("p", "nvPr") + "/" + q("p", "ph"))
+        lay = self.pkg.related(slide_part, "/slideLayout")
+        mas = self.pkg.related(lay[0], "/slideMaster") if lay else []
+        mroot = self._root(mas[0]) if mas else None
+        if ph is not None:
+            for part in (lay[:1] + mas[:1]):
+                s = self._ph_shape(self._root(part), ph)
+                tb2 = s.find(q("p", "txBody")) if s is not None else None
+                out.append(self._lvl(tb2.find(q("a", "lstStyle")) if tb2 is not None else None, level))
+            typ = ph.get("type", "obj")
+            which = "titleStyle" if typ in ("title", "ctrTitle") else \
+                "otherStyle" if typ in ("dt", "ftr", "sldNum", "hdr") else "bodyStyle"
+        else:
+            which = "otherStyle"
+        txs = mroot.find(q("p", "txStyles")) if mroot is not None else None
+        out.append(self._lvl(txs.find(q("p", which)) if txs is not None else None, level))
+        if ph is None:
+            out.append(self._lvl(self.default, level))
+        return out
+
+    def bullet(self, slide_part, sp_el, p_el):
+        ppr = p_el.find(q("a", "pPr"))
+        level = int(ppr.get("lvl", "0")) if ppr is not None and (ppr.get("lvl") or "0").isdigit() else 0
+        d = {}
+        for src in [ppr] + self.chain(slide_part, sp_el, level):
+            for k, v in _bu_props(src).items():
+                d.setdefault(k, v)
+        if d.get("kind") is None:
+            return None
+        return d
+
+
+def compare_bullets(doc: OdpDoc, o, p, lists: PptxListStyles):
+    """(ok, total, problems) for the bullets / numbers of one text element."""
+    if p["tag"] != "sp" or o["kind"] not in ("text", "shape") or p.get("math"):
+        return 0, 0, []
+    el = o["el"].find(q("draw", "text-box")) if o["kind"] == "text" else o["el"]
+    tb = p["el"].find(q("p", "txBody"))
+    if el is None or tb is None:
+        return 0, 0, []
+    oparas = odf_paragraphs(el)
+    pparas = tb.findall(q("a", "p"))
+    if len(oparas) != len(pparas) or not oparas:
+        return 0, 0, []
+    parent = {c: e for e in el.iter() for c in e}
+    ok = n = 0
+    probs = []
+    name = o["name"] or p["name"]
+    for k, ((pe, _lv), pp) in enumerate(zip(oparas, pparas)):
+        if not norm_text(odf_para_text(pe)):
+            continue                          # Impress shows no bullet on an empty paragraph
+        ob = odp_para_bullet(doc, o["el"], pe, parent)
+        if ob == "unknown":
+            continue
+        pb = lists.bullet(p["part"], p["el"], pp)
+        n += 1
+        what = []
+        if ob is None and pb is not None:
+            what.append("has a %s that Impress does not show" % ("number" if pb["kind"] == "num" else "bullet"))
+        elif ob is not None and pb is None:
+            what.append("lost its %s" % ("number" if ob["kind"] == "num" else "bullet"))
+        elif ob is not None:
+            if ob["kind"] != pb["kind"]:
+                what.append("%s became %s" % (ob["kind"], pb["kind"]))
+            elif ob["kind"] == "num" and ob["num"] != "other" and ob["num"] != pb.get("num"):
+                what.append("numbering '%s' became '%s'" % (_num_label(ob["num"]), _num_label(pb.get("num"))))
+            elif ob["kind"] == "char":
+                a, b = _bullet_look(ob["char"]), _bullet_look(pb.get("char"), pb.get("font"))
+                if a and b and a != b:
+                    what.append("bullet '%s' became '%s'" % (a, b))
+            if ob["size"] is not None and pb.get("size") is not None and abs(ob["size"] - pb["size"]) > 1.0:
+                what.append("bullet size %d%% became %d%%" % (round(ob["size"]), round(pb["size"])))
+            if ob["color"] and pb.get("color") and pb["color"] != "other" and ob["color"] != pb["color"]:
+                what.append("bullet colour #%s became #%s" % (ob["color"], pb["color"]))
+        if what:
+            probs.append("paragraph %d of '%s': %s" % (k + 1, name, ", ".join(what)))
+        else:
+            ok += 1
+    return ok, n, probs
+
+
 def compare_paragraphs(doc: OdpDoc, o, p, corr=None):
     """Mismatch descriptions for spacing/indents of a text element ([] if all equal, None if
     the element cannot be compared).  corr: {paragraph index: pt} deliberate gap changes that
@@ -4969,6 +5560,37 @@ def compare_slide_timing(doc, oslide, pslide, pairs, pkg, si):
     return ok, len(ofx), t_ok, t_tot, probs
 
 
+def compare_links(doc: OdpDoc, pkg: Package, pairs_by_slide):
+    """(found, expected, problems) for the hyperlinks on text: same target, in the same text block."""
+    ok = n = 0
+    probs = []
+    cache = {}
+    for si, pairs in enumerate(pairs_by_slide):
+        for o, p in pairs:
+            if p["tag"] not in ("sp", "graphicFrame") or o["kind"] in ("group", "image", "media", "chart", "math"):
+                continue
+            want = [_link_key(h) for h, _ in odp_text_links(doc, o["el"])]
+            if not want:
+                continue
+            if p["part"] not in cache:
+                cache[p["part"]] = pkg.text(p["part"])
+            xml = cache[p["part"]]
+            span = shape_span(xml, p["id"], p["tag"])
+            have = [k for _, k in pptx_text_links(pkg, p["part"], xml[span[0]:span[1]])] if span else []
+            left = list(have)
+            hit = 0
+            for k in want:
+                if k in left:
+                    left.remove(k)
+                    hit += 1
+            n += len(want)
+            ok += hit
+            if hit < len(want):
+                probs.append("slide %d: %d of %d hyperlink(s) in '%s' are missing or point elsewhere" %
+                             (si + 1, len(want) - hit, len(want), o["name"] or p["name"]))
+    return ok, n, probs
+
+
 def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, rep: Report):
     problems, notes_w = [], []
     if len(oslides) != len(pslides):
@@ -4988,6 +5610,8 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
     n_notes = n_notes_ok = 0
     n_pfmt = n_pfmt_ok = 0
     n_img_exact = n_gif = n_gif_ok = 0
+    n_bu = n_bu_ok = 0
+    lists = PptxListStyles(pkg)
     reencoded = 0
     for si, (os_, ps, pairs) in enumerate(zip(oslides, pslides, pairs_by_slide)):
         paired_o = {id(o) for o, _ in pairs}
@@ -4999,6 +5623,14 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
                                 (si + 1, o["name"] or "unnamed", o["kind"]))
         for o, p in pairs:
             k = o["kind"]
+            try:
+                b_ok, b_n, b_probs = compare_bullets(doc, o, p, lists)
+            except Exception:
+                b_ok = b_n = 0
+                b_probs = []
+            n_bu += b_n
+            n_bu_ok += b_ok
+            problems += ["slide %d: %s" % (si + 1, x) for x in b_probs]
             pb = compare_paragraphs(doc, o, p, getattr(pkg, "gap_corr", {}).get((p["part"], p["id"])))
             if pb is not None:
                 n_pfmt += 1
@@ -5133,6 +5765,8 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
              "%d/%d text blocks" % (n_text_ok, n_text)]
     if n_pfmt:
         parts.append("%d/%d paragraph spacing+indent sets" % (n_pfmt_ok, n_pfmt))
+    if n_bu:
+        parts.append("%d/%d bullet/number settings" % (n_bu_ok, n_bu))
     if n_img:
         parts.append("%d/%d pictures (%d byte-identical)" % (n_img_p, n_img, n_img_exact))
     if n_gif:
@@ -5155,6 +5789,14 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
     if f_n:
         parts.append("%d/%d footer fields" % (f_ok, f_n))
         problems.extend(f_probs)
+    try:
+        l_ok, l_n, l_probs = compare_links(doc, pkg, pairs_by_slide)
+    except Exception:
+        l_ok = l_n = 0
+        l_probs = []
+    if l_n:
+        parts.append("%d/%d hyperlinks" % (l_ok, l_n))
+        problems.extend(l_probs)
     if n_tr:
         parts.append("%d/%d slide transitions" % (n_tr_ok, n_tr))
     level = "ok" if not problems else "fail"
@@ -5507,6 +6149,18 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         if not os.access(out_dir, os.W_OK):
             raise RuntimeError("cannot write to the folder %s - choose another one with -o "
                                "(for example: -o ~/Desktop)" % out_dir)
+        if os.path.getsize(odp_path) == 0:
+            raise RuntimeError("this file is empty (0 bytes) - it was not saved completely, or the copy "
+                               "to this folder failed. Copy it again or save it again in Impress, then retry.")
+        try:
+            with zipfile.ZipFile(odp_path) as zz:
+                encrypted = b"encryption-data" in zz.read("META-INF/manifest.xml")
+        except Exception:
+            encrypted = False
+        if encrypted:
+            raise RuntimeError("this presentation is protected with a password, so it cannot be read without "
+                               "Impress. Open it in Impress, choose File > Save As, untick 'Save with "
+                               "password', save it, then retry.")
         try:
             doc = OdpDoc(odp_path)
         except (zipfile.BadZipFile, KeyError, ET.ParseError) as ex:
@@ -5586,9 +6240,10 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         safe("Equations", fix_math, pkg, doc, oslides, pairs, rep, odp_pdf, work)
         safe("Text boxes", fix_autogrow, pkg, doc, pairs, rep)
         safe("Text wrap", fix_text_wrap, pkg, pairs, rep)
-        safe("Links", fix_hyperlink_color, pkg, rep)
+        safe("Links", fix_hyperlink_color, pkg, rep, doc, pairs)
         safe("Autofit", note_autofit, pkg, rep)
         safe("Charts", fix_charts, pkg, rep)
+        safe("Charts", fix_chart_styles, pkg, rep)
         safe("Pictures", fix_pictures, pkg, doc, pairs, rep)
         safe("Colours", fix_theme_colors, pkg, doc, pairs, rep)
         safe("Shapes", fix_shape_geometry, pkg, pairs, rep)
