@@ -54,7 +54,7 @@ The .odp is never modified.  Each .pptx gets a <name>_conversion_report.txt.
 Needs Python 3.8+ and LibreOffice.  Uses fontconfig (fc-list, fc-match) to find
 fonts and poppler-utils (pdftoppm) for CHECK 3 and equation pictures; both are
 standard on Linux desktops.  Optional: numpy (faster CHECK 3) and fonttools
-(lets .otf/CFF fonts be embedded): pip install numpy fonttools
+(lets .otf/CFF fonts be embedded): sudo apt install python3-numpy python3-fonttools
 Nothing outside the Python standard library is required.
 """
 
@@ -79,7 +79,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "1.9"
+__version__ = "2.0"
 
 # --------------------------------------------------------------------------- #
 #  Constants
@@ -254,6 +254,33 @@ def find_soffice() -> list | None:
         if r.returncode == 0:
             return ["flatpak", "run", "--command=soffice", "org.libreoffice.LibreOffice"]
     return None
+
+
+def _lo_release(text: str):
+    """(major, minor) from 'LibreOffice 7.3.7.2 30(Build:2)' or a meta:generator such as
+    'LibreOffice/26.8.2.2$Linux_X86_64 ...'; None for anything else."""
+    m = re.search(r"LibreOffice(?:Dev)?[ /](\d+)\.(\d+)", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def newer_deck_note(odp_path: str, lo_version: str) -> str:
+    """A plain note when the file was last saved by a newer LibreOffice than the one converting it:
+    the older Impress may show some things (theme colours of tables, for example) differently from
+    how the author saw them, and the export follows what the older Impress shows."""
+    try:
+        with zipfile.ZipFile(odp_path) as zz:
+            meta = zz.read("meta.xml").decode("utf-8", "replace")
+    except Exception:
+        return ""
+    m = re.search(r"<meta:generator>([^<]*)</meta:generator>", meta)
+    saved, conv = _lo_release(m.group(1) if m else ""), _lo_release(lo_version)
+    if not saved or not conv or saved <= conv:
+        return ""
+    return ("this file was last saved by LibreOffice %d.%d, which is newer than the LibreOffice %d.%d "
+            "used for the conversion. The older version may show a few things differently from how they "
+            "looked when the file was saved (for example table colours taken from the theme), and the PPTX "
+            "follows what the older version shows. For the most faithful result, convert on the computer "
+            "where the file was made, or install LibreOffice %d.%d or newer here." % (saved + conv + saved))
 
 
 class LibreOffice:
@@ -1524,7 +1551,8 @@ def fix_fonts(pkg: Package, doc: OdpDoc, rep: Report, embed: bool, loc: FontLoca
             data = ff.data
             if ff.cff:
                 if not have_ft:
-                    notes.append("%s: .otf (CFF) font - run 'pip install fonttools' to embed it" % slot)
+                    notes.append("%s: .otf (CFF) font - install python3-fonttools ('sudo apt install "
+                                 "python3-fonttools') to embed it" % slot)
                     continue
                 try:
                     data = cff_to_truetype(data)
@@ -2928,6 +2956,59 @@ def odp_cell_fills(doc: OdpDoc, tbl):
             r += 1
     return out
 
+
+
+_TILE_ALIGN = {"top-left": "tl", "top": "t", "top-right": "tr", "left": "l", "center": "ctr", "right": "r",
+               "bottom-left": "bl", "bottom": "b", "bottom-right": "br"}
+
+
+def fix_tile_fills(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
+    """A picture repeated as a shape fill: LibreOffice 7.3 and older write a bare <a:tile/>, which starts
+    the tiles at the top-left corner; Impress starts them from the fill's reference point (the centre
+    unless set otherwise). The tile settings are written out from the ODP."""
+    n = 0
+    for sl in pairs_by_slide:
+        for o, p in sl:
+            if p["tag"] != "sp" or o["kind"] not in ("shape", "text", "frame"):
+                continue
+            el = o["el"]
+            if (doc.shape_prop(el, "draw", "fill") or "") != "bitmap" or \
+                    (doc.shape_prop(el, "style", "repeat") or "repeat") != "repeat":
+                continue
+            ref = doc.shape_prop(el, "draw", "fill-image-ref-point") or "center"
+            if any((doc.shape_prop(el, "draw", a) or "0%").strip() not in ("0%", "0")
+                   for a in ("fill-image-ref-point-x", "fill-image-ref-point-y")):
+                continue                     # an extra offset: leave LibreOffice's own export alone
+            scale = []
+            for a in ("fill-image-width", "fill-image-height"):
+                v = (doc.shape_prop(el, "draw", a) or "").strip()
+                if not v or v in ("0", "0cm", "0in", "0mm", "0pt"):
+                    scale.append(100000)
+                elif v.endswith("%"):
+                    try:
+                        scale.append(int(round(float(v[:-1]) * 1000)))
+                    except ValueError:
+                        scale.append(None)
+                else:
+                    scale.append(None)       # an absolute tile size: not handled here
+            if None in scale or ref not in _TILE_ALIGN:
+                continue
+            xml = pkg.text(p["part"])
+            span = shape_span(xml, p["id"], "sp")
+            if not span:
+                continue
+            seg = xml[span[0]:span[1]]
+            m = re.search(r"<a:tile\s*/>|<a:tile\s*>\s*</a:tile>", seg)
+            if not m:
+                continue
+            tile = '<a:tile tx="0" ty="0" sx="%d" sy="%d" flip="none" algn="%s"/>' % (
+                scale[0], scale[1], _TILE_ALIGN[ref])
+            seg = seg[:m.start()] + tile + seg[m.end():]
+            pkg.set_text(p["part"], xml[:span[0]] + seg + xml[span[1]:])
+            n += 1
+    if n:
+        rep.add("ok", "Pictures", "%d picture fill(s) repeated from the same starting point as in Impress "
+                "(LibreOffice's export would start the pattern at the top-left corner)" % n)
 
 
 def fix_text_wrap(pkg: Package, pairs_by_slide, rep: Report):
@@ -6171,6 +6252,12 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         raw = lo.convert(odp_path, "pptx:Impress MS PowerPoint 2007 XML", os.path.join(work, "lo"))
         publish(raw)                      # safety net: a PPTX exists even if anything below fails
         rep.add("ok", "Export", "LibreOffice export done (%s)" % (lo.version or "LibreOffice"))
+        try:
+            note = newer_deck_note(odp_path, lo.version)
+            if note:
+                rep.add("info", "Version", note)
+        except Exception:
+            pass
         pkg = Package(raw)
 
         try:
@@ -6245,6 +6332,7 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         safe("Charts", fix_charts, pkg, rep)
         safe("Charts", fix_chart_styles, pkg, rep)
         safe("Pictures", fix_pictures, pkg, doc, pairs, rep)
+        safe("Pictures", fix_tile_fills, pkg, doc, pairs, rep)
         safe("Colours", fix_theme_colors, pkg, doc, pairs, rep)
         safe("Shapes", fix_shape_geometry, pkg, pairs, rep)
         safe("Shapes", fix_undrawn_shapes, pkg, doc, oslides, pairs, layout_custom, rep)

@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 *_conversion_report.txt
 /out/
+tests/ooxml_check/bin/
+tests/ooxml_check/obj/
