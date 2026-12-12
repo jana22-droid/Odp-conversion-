@@ -9,7 +9,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$1; S=${2:-soffice}; PY=${PY:-python3}
 rm -rf "$OUT"; mkdir -p "$OUT"
-if [ -n "$DECKS" ]; then cp $DECKS "$OUT"/; else cp "$HERE"/decks/*.odp "$OUT"/; fi
-CONVERSION_PPT_SOFFICE=$S $PY "$HERE/../conversion_ppt.py" "$OUT" -y > "$OUT/log.txt" 2>&1
+# converted in place (results go to OUTDIR), so links to tests/assets keep working
+CONVERSION_PPT_SOFFICE=$S $PY "$HERE/../conversion_ppt.py" ${DECKS:-"$HERE"/decks/*.odp} -o "$OUT" -y > "$OUT/log.txt" 2>&1
 echo "exit=$?"
-grep -E "^/|✖|⚠|=>" "$OUT/log.txt" | sed "s#$OUT/##g" | cut -c1-210
+grep -E "^/|✖|⚠|=>" "$OUT/log.txt" | sed -e "s#$OUT/##g" -e "s#$HERE/decks/##g" | cut -c1-210

@@ -28,6 +28,7 @@ from com.sun.star.awt import Point, Size
 OUT = os.path.abspath(sys.argv[1])
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS = os.path.join(HERE, "assets")
+BEEP = uno.systemPathToFileUrl(os.path.join(ASSETS, "beep.wav"))
 SOFFICE = os.environ.get("SOFFICE", "soffice")
 PORT = int(os.environ.get("PORT", "2361"))
 PER_SLIDE = 12
@@ -92,7 +93,8 @@ def load_presets():
     out = []
     for el in root.iter():
         attrs = {qn(k)[0]: v for k, v in el.attrib.items()}
-        if "presentation:preset-id" in attrs and attrs.get("presentation:preset-class") != "media-call":
+        if "presentation:preset-id" in attrs and attrs.get("presentation:preset-class") != "media-call" \
+                and len(el):            # "random" is an empty placeholder: Impress picks a real effect
             out.append(el)
     return out
 
@@ -169,10 +171,11 @@ class Fx:
     """One effect to place: preset node, target id, and timing options."""
 
     def __init__(self, preset, target, node="on-click", delay=0.0, dur=None, repeat=None, rewind=False,
-                 accel=None, decel=None, group=None, sub_item=None):
+                 accel=None, decel=None, group=None, sub_item=None, sound=None):
         self.preset, self.target, self.node = preset, target, node
         self.delay, self.dur, self.repeat, self.rewind = delay, dur, repeat, rewind
         self.accel, self.decel, self.group, self.sub_item = accel, decel, group, sub_item
+        self.sound = sound
 
     def length(self):
         d = self.dur if self.dur is not None else effect_duration(self.preset)
@@ -197,11 +200,17 @@ class Fx:
             over["smil:decelerate"] = str(self.decel)
         if self.group is not None:
             over["presentation:group-id"] = str(self.group)
-        return ser(self.preset, self.target, over, scale, True, self.sub_item)
+        x = ser(self.preset, self.target, over, scale, True, self.sub_item)
+        if self.sound:                  # "Sound" in the effect options: an audio node inside the effect
+            end = x.rfind("</")
+            x = x[:end] + '<anim:audio smil:begin="0s" xlink:href="%s"/>' % esc(self.sound) + x[end:]
+        return x
 
 
-def sequence(effects, root_attrs='presentation:node-type="main-sequence"'):
-    """Main or interactive sequence: click groups -> with/after groups -> effects."""
+def sequence(effects, root_attrs='presentation:node-type="main-sequence"', click="indefinite"):
+    """Main or interactive sequence: click groups -> with/after groups -> effects.
+    click: begin of a click group - "indefinite" (next click) in the main sequence, "<id>.click" in an
+    interactive sequence (Impress keeps the trigger on every click group, not on the sequence)."""
     groups = []                     # [[(begin, [fx...]), ...], ...]
     for fx in effects:
         if fx.node == "on-click" or not groups:
@@ -215,7 +224,7 @@ def sequence(effects, root_attrs='presentation:node-type="main-sequence"'):
     for g in groups:
         # a click group waits for a click, unless its first effect starts on its own (only possible
         # for the first group of a sequence: "with previous"/"after previous" as the first effect)
-        begin = "indefinite" if g[0][1][0].node == "on-click" else "0s"
+        begin = click if g[0][1][0].node == "on-click" else "0s"
         out.append('<anim:par smil:begin="%s" smil:fill="hold">%s</anim:par>' % (
             begin, "".join('<anim:par smil:begin="%gs" smil:fill="hold">%s</anim:par>' % (
                 b, "".join(f.xml() for f in fx)) for b, fx in g)))
@@ -224,23 +233,25 @@ def sequence(effects, root_attrs='presentation:node-type="main-sequence"'):
 
 # ---- build the slides with UNO ------------------------------------------------------------
 prof = tempfile.mkdtemp()
-proc = subprocess.Popen([SOFFICE, "-env:UserInstallation=file://" + prof, "--headless", "--invisible",
-                         "--norestore", "--accept=socket,host=127.0.0.1,port=%d;urp;" % PORT],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-local = uno.getComponentContext()
-res = local.ServiceManager.createInstanceWithContext("com.sun.star.bridge.UnoUrlResolver", local)
-ctx = None
-for _ in range(120):
-    try:
-        ctx = res.resolve("uno:socket,host=127.0.0.1,port=%d;urp;StarOffice.ComponentContext" % PORT)
-        break
-    except Exception:
-        time.sleep(0.5)
-if ctx is None:
-    proc.kill()
+
+
+def start_office():
+    pr = subprocess.Popen([SOFFICE, "-env:UserInstallation=file://" + prof, "--headless", "--invisible",
+                           "--norestore", "--accept=socket,host=127.0.0.1,port=%d;urp;" % PORT],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    local = uno.getComponentContext()
+    res = local.ServiceManager.createInstanceWithContext("com.sun.star.bridge.UnoUrlResolver", local)
+    for _ in range(120):
+        try:
+            cx = res.resolve("uno:socket,host=127.0.0.1,port=%d;urp;StarOffice.ComponentContext" % PORT)
+            return pr, cx.ServiceManager, cx.ServiceManager.createInstanceWithContext("com.sun.star.frame.Desktop", cx), cx
+        except Exception:
+            time.sleep(0.5)
+    pr.kill()
     sys.exit("could not connect to LibreOffice")
-smgr = ctx.ServiceManager
-desk = smgr.createInstanceWithContext("com.sun.star.frame.Desktop", ctx)
+
+
+proc, smgr, desk, ctx = start_office()
 doc = desk.loadComponentFromURL("private:factory/simpress", "_blank", 0, (pv("Hidden", True),))
 pages = doc.DrawPages
 gp = smgr.createInstanceWithContext("com.sun.star.graphic.GraphicProvider", ctx)
@@ -361,7 +372,7 @@ plans.append([("main", [
     ("rewind", preset_named("ooo-emphasis-grow-and-shrink"), None, {"rewind": True}),
     ("accel_decel", fly, None, {"accel": 0.5, "decel": 0.5}),
     ("fast_0_3s", wipe, None, {"dur": 0.3, "node": "with-previous", "delay": 0.25}),
-    ("multi", fade, None, {}),
+    ("multi", fade, None, {"sound": BEEP}),
     ("multi", spin, None, {"node": "after-previous"}),
     ("multi", out_, None, {"node": "after-previous", "delay": 0.5}),
 ])])
@@ -411,6 +422,8 @@ tbl.Name = "table1"
 model = tbl.Model
 model.Rows.insertByIndex(0, 1)
 model.Columns.insertByIndex(0, 1)
+for cc in range(model.Columns.Count):          # a new column has no width of its own: give both one
+    model.Columns.getByIndex(cc).Width = 4300
 for rr in range(model.Rows.Count):
     for cc in range(model.Columns.Count):
         model.getCellByPosition(cc, rr).setString("r%dc%d" % (rr + 1, cc + 1))
@@ -430,7 +443,8 @@ plans.append([("main", [("pic_png", fade, None, {}),
                         ("pic_gif", out_, None, {"node": "with-previous"})]),
               ("interactive", ("button", [("answer", preset_named("ooo-entrance-fly-in", "from-bottom"), None, {}),
                                           ("answer", preset_named("ooo-emphasis-font-color"), None,
-                                           {"node": "after-previous"})]))])
+                                           {"node": "after-previous"}),
+                                          ("answer", spin, None, {})]))])
 slide_no += 1
 
 # transitions: a different preset on every slide, varying speed and advance mode
@@ -458,11 +472,18 @@ for i in range(pages.Count):
     if i % 5 == 4:
         pg.Change = 1                                  # advance automatically after ...
         pg.Duration = 4                                # ... 4 seconds
+    if i % 7 == 6:
+        pg.Sound = BEEP                                # transition sound
     pg.Name = "slide%02d" % (i + 1)
 
 tmp1 = os.path.join(prof, "stage1.odp")
 doc.storeToURL(uno.systemPathToFileUrl(tmp1), (pv("FilterName", "impress8"),))
-doc.close(True)
+try:
+    doc.close(True)
+except Exception:                   # LibreOffice 6.4 can crash closing a slide show with sounds: restart it
+    proc.kill()
+    proc.wait()
+    proc, smgr, desk, ctx = start_office()
 
 # ---- inject the animations into content.xml -----------------------------------------------
 zin = zipfile.ZipFile(tmp1)
@@ -550,8 +571,8 @@ for si in range(len(plans) - 1, -1, -1):
         elif kind == "interactive":
             trig, lst = payload
             seqfx = [Fx(presets[pidx], shape_id(nm), **opt) for nm, pidx, _, opt in lst]
-            extra.append(sequence(seqfx, 'smil:begin="%s.click" presentation:node-type="interactive-sequence"'
-                                  % shape_id(trig)))
+            extra.append(sequence(seqfx, 'presentation:node-type="interactive-sequence"',
+                                  "%s.click" % shape_id(trig)))
             injected += len(seqfx)
     injected += len(main_fx)
     timing = sequence(main_fx) + "".join(extra)
@@ -562,11 +583,13 @@ for si, timing in sorted(inserts, reverse=True):
     pgx = page_spans[si]
     seg = pgx.group(0)
     root = re.search(r'<anim:par\b[^>]*presentation:node-type="timing-root"[^>]*>', seg)
+    notes = seg.find("<presentation:notes")
+    pos = notes if notes >= 0 else seg.rfind("</draw:page>")
     if root:
-        seg = seg[:root.end()] + timing + seg[root.end():]
+        # after the slide transition, which Impress only recognises as the timing root's first child
+        end = seg.rfind("</anim:par>", root.end(), pos)
+        seg = seg[:end] + timing + seg[end:]
     else:
-        notes = seg.find("<presentation:notes")
-        pos = notes if notes >= 0 else seg.rfind("</draw:page>")
         seg = seg[:pos] + '<anim:par presentation:node-type="timing-root">' + timing + "</anim:par>" + seg[pos:]
     c = c[:pgx.start()] + seg + c[pgx.end():]
 

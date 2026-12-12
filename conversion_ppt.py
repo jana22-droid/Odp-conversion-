@@ -61,6 +61,7 @@ Nothing outside the Python standard library is required.
 from __future__ import annotations
 
 import argparse
+import colorsys
 import difflib
 import glob
 import io
@@ -108,6 +109,7 @@ NS = {
     "a14": "http://schemas.microsoft.com/office/drawing/2010/main",
     "m": "http://schemas.openxmlformats.org/officeDocument/2006/math",
     "c": "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    "p14": "http://schemas.microsoft.com/office/powerpoint/2010/main",
     "pr": "http://schemas.openxmlformats.org/package/2006/relationships",
     "ct": "http://schemas.openxmlformats.org/package/2006/content-types",
 }
@@ -524,6 +526,15 @@ class OdpDoc:
         return self.style_prop("drawing-page", ga(page, "draw", "style-name"), prefix, attr,
                                sub="drawing-page-properties")
 
+    def page_sound(self, page):
+        """Sound file (href) played with the slide transition, or None."""
+        st = self.st.get(("drawing-page", ga(page, "draw", "style-name")))
+        for pr in (st.findall(q("style", "drawing-page-properties")) if st is not None else []):
+            snd = pr.find(q("presentation", "sound"))
+            if snd is not None:
+                return ga(snd, "xlink", "href", "") or ""
+        return None
+
 
 # --- ODP element scan --------------------------------------------------------
 SHAPE_TAGS = {"custom-shape", "rect", "ellipse", "circle", "polygon", "polyline", "path",
@@ -671,6 +682,7 @@ def scan_odp(doc: OdpDoc):
         hidden = doc.page_prop(page, "presentation", "visibility") == "hidden" or \
             doc.page_prop(page, "presentation", "display") == "false"
         slides.append({"index": idx, "name": ga(page, "draw", "name", ""), "elems": elems, "notes": notes,
+                       "page": page,
                        "effects": effects, "transition": bool(trans and trans not in ("none",)),
                        "hidden": hidden})
     return slides
@@ -2216,6 +2228,125 @@ def _set_attr(tag_xml: str, name: str, value: str) -> str:
     return tag_xml[:end] + ' %s="%s"' % (name, value) + tag_xml[end:]
 
 
+def _hex_rgb(v):
+    v = (v or "").strip().lstrip("#")
+    return tuple(int(v[i:i + 2], 16) for i in (0, 2, 4)) if re.match(r"^[0-9a-fA-F]{6}$", v) else None
+
+
+def theme_colors(pkg: Package, slide_part: str):
+    """{scheme name: (r, g, b)} for a slide, following its master's colour map (bg1 -> lt1 ...)."""
+    lay = pkg.related(slide_part, "/slideLayout")
+    mas = pkg.related(lay[0], "/slideMaster") if lay else []
+    th = pkg.related(mas[0], "/theme") if mas else []
+    if not th:
+        return {}
+    root = ET.fromstring(pkg.parts[th[0]])
+    cols = {}
+    cs = root.find(".//" + q("a", "clrScheme"))
+    for c in (cs if cs is not None else []):
+        v = c.find(q("a", "srgbClr"))
+        rgb = _hex_rgb(v.get("val")) if v is not None else None
+        if rgb is None:
+            v = c.find(q("a", "sysClr"))
+            rgb = _hex_rgb(v.get("lastClr")) if v is not None else None
+        if rgb:
+            cols[local(c.tag)] = rgb
+    cmap = {"bg1": "lt1", "tx1": "dk1", "bg2": "lt2", "tx2": "dk2"}
+    m = ET.fromstring(pkg.parts[mas[0]]).find(q("p", "clrMap"))
+    if m is not None:
+        cmap.update({k: v for k, v in m.attrib.items() if k in cmap})
+    for k, v in cmap.items():
+        if v in cols:
+            cols[k] = cols[v]
+    return cols
+
+
+def scheme_rgb(val, mods, cols):
+    """RGB PowerPoint shows for <a:schemeClr val=...> with lumMod/lumOff; None if other modifiers are used."""
+    rgb = cols.get(val)
+    if rgb is None:
+        return None
+    h, l, s_ = colorsys.rgb_to_hls(*[c / 255.0 for c in rgb])
+    for n, v in mods:
+        if n == "lumMod":
+            l *= v / 100000.0
+        elif n == "lumOff":
+            l += v / 100000.0
+        elif n != "alpha":
+            return None
+    l = min(1.0, max(0.0, l))
+    return tuple(int(round(c * 255)) for c in colorsys.hls_to_rgb(h, l, s_))
+
+
+_SCHEME_RE = re.compile(r'<a:schemeClr val="(\w+)"\s*(?:/>|>(.*?)</a:schemeClr>)', re.S)
+
+
+def _fix_scheme_in(seg, want, cols):
+    """Replace the first schemeClr in seg by want (r, g, b) if it shows another colour."""
+    m = _SCHEME_RE.search(seg)
+    if not m or want is None:
+        return seg, False
+    mods = [(n, int(v)) for n, v in re.findall(r'<a:(\w+) val="(-?\d+)"\s*/>', m.group(2) or "")]
+    shown = scheme_rgb(m.group(1), mods, cols)
+    if shown is None or max(abs(a - b) for a, b in zip(shown, want)) <= 3:
+        return seg, False
+    alpha = "".join(re.findall(r'<a:alpha val="\d+"\s*/>', m.group(2) or ""))
+    hexv = "%02X%02X%02X" % tuple(want)
+    new = '<a:srgbClr val="%s">%s</a:srgbClr>' % (hexv, alpha) if alpha else '<a:srgbClr val="%s"/>' % hexv
+    return seg[:m.start()] + new + seg[m.end():], True
+
+
+def fix_theme_colors(pkg: Package, doc: OdpDoc, pairs, rep: Report):
+    """LibreOffice 7.6+ keeps a 'theme colour' link next to each colour. When the two disagree (the colour
+    was changed by a macro, another program or an older version), Impress shows the plain colour but the
+    PPTX export writes the theme colour - write the colour Impress shows instead."""
+    n = 0
+    for sl in pairs:
+        by_part = {}
+        for o, p in sl:
+            if p["tag"] in ("sp", "cxnSp") and o["kind"] in ("shape", "text", "line", "connector", "frame"):
+                by_part.setdefault(p["part"], []).append((o, p))
+        for part, lst in by_part.items():
+            cols = theme_colors(pkg, part)
+            if not cols:
+                continue
+            xml = pkg.text(part)
+            orig = xml
+            for o, p in lst:
+                span = shape_span(xml, p["id"], p["tag"])
+                if not span:
+                    continue
+                seg = xml[span[0]:span[1]]
+                sp0, sp1 = seg.find("<p:spPr"), seg.find("</p:spPr>")
+                if sp0 < 0 or sp1 < 0:
+                    continue
+                sppr = seg[sp0:sp1]
+                ln = sppr.find("<a:ln")
+                fill_part, line_part = (sppr[:ln], sppr[ln:]) if ln >= 0 else (sppr, "")
+                el, changed = o["el"], False
+                if (doc.shape_prop(el, "draw", "fill") or "solid") == "solid" and "<a:solidFill>" in fill_part:
+                    fill_part, c1 = _fix_scheme_in(fill_part, _hex_rgb(doc.shape_prop(el, "draw", "fill-color")), cols)
+                    changed |= c1
+                if line_part and (doc.shape_prop(el, "draw", "stroke") or "solid") != "none":
+                    lp_end = line_part.find("</a:ln>")
+                    head = line_part[:lp_end] if lp_end >= 0 else line_part
+                    if "<a:solidFill>" in head:
+                        head2, c2 = _fix_scheme_in(head, _hex_rgb(doc.shape_prop(el, "svg", "stroke-color")), cols)
+                        if c2:
+                            line_part = head2 + line_part[len(head):]
+                            changed = True
+                if changed:
+                    seg = seg[:sp0] + fill_part + line_part + seg[sp1:]
+                    xml = xml[:span[0]] + seg + xml[span[1]:]
+                    n += 1
+            if xml != orig:
+                pkg.set_text(part, xml)
+    if n:
+        rep.add("ok", "Colours", "%d shape(s) carried an outdated theme-colour link: they now have the colour "
+                "Impress shows (LibreOffice's export would have used the theme colour)" % n)
+
+
+
 def fix_text_wrap(pkg: Package, pairs_by_slide, rep: Report):
     done = 0
     for slide_pairs in pairs_by_slide:
@@ -3317,6 +3448,40 @@ def fix_charts(pkg: Package, rep: Report):
                 "will not open its numbers" % s)
 
 
+def fix_table_grid(pkg: Package, pairs, rep: Report):
+    """Impress stores 'optimal' rows/columns with size 0 and stretches them so the table fills its frame;
+    the PPTX keeps the 0 (PowerPoint and LibreOffice then guess). Give such rows/columns the size Impress
+    draws: what is left of the frame after the fixed rows/columns, shared equally."""
+    n = 0
+    for sl in pairs:
+        for o, p in sl:
+            if o["kind"] != "table" or p["tag"] != "graphicFrame" or not o["geom"]:
+                continue
+            xml = pkg.text(p["part"])
+            span = shape_span(xml, p["id"], "graphicFrame")
+            if not span:
+                continue
+            seg = xml[span[0]:span[1]]
+            ext = re.search(r'<p:xfrm>.*?<a:ext cx="(\d+)" cy="(\d+)"', seg, re.S)
+            if not ext:
+                continue
+            new = seg
+            for tag, attr, total in (("gridCol", "w", int(ext.group(1))), ("tr", "h", int(ext.group(2)))):
+                vals = [int(v) for v in re.findall(r'<a:%s %s="(\d+)"' % (tag, attr), new)]
+                zeros = vals.count(0)
+                left = total - sum(vals)
+                if not zeros or left <= GEOM_TOLERANCE_EMU:
+                    continue
+                share = str(int(round(left / zeros)))
+                new = re.sub(r'(<a:%s %s=")0(")' % (tag, attr), lambda m: m.group(1) + share + m.group(2), new)
+            if new != seg:
+                pkg.set_text(p["part"], xml[:span[0]] + new + xml[span[1]:])
+                n += 1
+    if n:
+        rep.add("ok", "Tables", "%d table(s) had rows or columns of 'optimal' size stored as 0: they now have "
+                "the size Impress draws, so the table fills its frame in PowerPoint too" % n)
+
+
 def fix_geometry(pkg: Package, pairs_by_slide, rep: Report):
     """Move/resize top-level elements that drifted by more than the tolerance."""
     moved = []
@@ -3358,6 +3523,825 @@ def fix_geometry(pkg: Package, pairs_by_slide, rep: Report):
             moved.append("slide %d '%s' (%s)" % (si + 1, o["name"] or p["name"], mm(d)))
     if moved:
         rep.add("ok", "Geometry", "put back where the ODP has them: " + "; ".join(moved))
+
+
+# --------------------------------------------------------------------------- #
+#  Animations and slide transitions
+# --------------------------------------------------------------------------- #
+# Impress stores an effect as an anim:par (or anim:iterate for "by word/letter") carrying
+# presentation:node-type / preset-class / preset-id / preset-sub-type, holding the behaviours
+# (anim:set, anim:animate, anim:transitionFilter ...).  PowerPoint stores the same as a p:cTn with
+# nodeType / presetClass / presetID / presetSubtype holding p:set, p:anim, p:animEffect ...
+# PowerPoint plays the behaviours; the preset numbers name the effect in its Animation Pane.
+ANIM_CLASS = {"entrance": "entr", "exit": "exit", "emphasis": "emph", "motion-path": "path",
+              "media-call": "mediacall", "ole-action": "verb"}
+ANIM_CLASS_WORD = {"entr": "entrance", "exit": "exit", "emph": "emphasis", "path": "motion path",
+                   "mediacall": "media", "verb": "object action", None: "custom"}
+ANIM_NODE = {"on-click": "clickEffect", "with-previous": "withEffect", "after-previous": "afterEffect"}
+ANIM_NODE_WORD = {"clickEffect": "on click", "withEffect": "with previous", "afterEffect": "after previous"}
+# Preset numbers PowerPoint uses (LibreOffice's own table, oox/source/ppt/commontimenodecontext.cxx).
+_ANIM_PRESETS = {
+    "entr": "appear 1 fly-in 2 venetian-blinds 3 box 4 checkerboard 5 circle 6 fly-in-slow 7 diamond 8 "
+            "dissolve-in 9 fade-in 10 flash-once 11 peek-in 12 plus 13 random-bars 14 spiral-in 15 split 16 "
+            "stretchy 17 diagonal-squares 18 swivel 19 wedge 20 wheel 21 wipe 22 zoom 23 random 24 "
+            "boomerang 25 bounce 26 colored-lettering 27 movie-credits 28 ease-in 29 float 30 turn-and-grow 31 "
+            "breaks 34 pinwheel 35 rise-up 37 falling-in 38 thread 39 unfold 40 whip 41 ascend 42 "
+            "center-revolve 43 fade-in-and-swivel 45 descend 47 sling 48 spin-in 49 compress 50 magnify 51 "
+            "curve-up 52 fade-in-and-zoom 53 glide 54 expand 55 flip 56 fold 58",
+    "emph": "fill-color 1 font 2 font-color 3 font-size 4 font-style 5 grow-and-shrink 6 line-color 7 spin 8 "
+            "transparency 9 bold-flash 10 blast 14 bold-reveal 15 color-over-by-word 16 reveal-underline 18 "
+            "color-blend 19 color-over-by-letter 20 complementary-color 21 complementary-color-2 22 "
+            "contrasting-color 23 darken 24 desaturate 25 flash-bulb 26 flicker 27 grow-with-color 28 "
+            "lighten 30 style-emphasis 31 teeter 32 vertical-highlight 33 wave 34 blink 35 shimmer 36",
+    "exit": "disappear 1 fly-out 2 venetian-blinds 3 box 4 checkerboard 5 circle 6 crawl-out 7 diamond 8 "
+            "dissolve 9 fade-out 10 flash-once 11 peek-out 12 plus 13 random-bars 14 spiral-out 15 split 16 "
+            "collapse 17 diagonal-squares 18 swivel 19 wedge 20 wheel 21 wipe 22 zoom 23 random 24 "
+            "boomerang 25 bounce 26 colored-lettering 27 movie-credits 28 ease-out 29 float 30 "
+            "turn-and-grow 31 breaks 34 pinwheel 35 sink-down 37 swish 38 thread 39 unfold 40 whip 41 "
+            "descend 42 center-revolve 43 fade-out-and-swivel 45 ascend 47 sling 48 fade-out-and-zoom 53 "
+            "contract 55 spin-out 49 stretchy 50 magnify 51 curve-down 52 glide 54 flip 56 fold 58",
+    "path": "4-point-star 16 5-point-star 5 6-point-star 11 8-point-star 17 circle 1 crescent-moon 6 diamond 3 "
+            "equal-triangle 13 oval 12 heart 9 hexagon 4 octagon 10 parallelogram 14 pentagon 15 "
+            "right-triangle 2 square 7 teardrop 18 trapezoid 8 arc-down 37 arc-left 51 arc-right 58 arc-up 44 "
+            "bounce-left 41 bounce-right 54 curvy-left 48 curvy-right 61 decaying-wave 60 "
+            "diagonal-down-right 49 diagonal-up-right 56 down 42 funnel 52 spring 53 stairs-down 62 "
+            "turn-down 50 turn-down-right 36 turn-up 43 turn-up-right 57 up 64 wave 47 zigzag 38 bean 31 "
+            "buzz-saw 25 curved-square 20 curved-x 21 curvy-star 23 figure-8-four 28 horizontal-figure-8 26 "
+            "inverted-square 34 inverted-triangle 33 loop-de-loop 24 neutron 29 peanut 27 clover 32 "
+            "pointy-star 19 swoosh 30 vertical-figure-8 22 left 35 right 63 spiral-left 55 spiral-right 46 "
+            "sine-wave 40 s-curve-1 59 s-curve-2 39 heartbeat 45"}
+_ANIM_PREFIX = {"entr": "ooo-entrance-", "emph": "ooo-emphasis-", "exit": "ooo-exit-", "path": "ooo-motionpath-"}
+ANIM_PRESET_ID = {}
+for _c, _s in _ANIM_PRESETS.items():
+    _w = _s.split()
+    for _i in range(0, len(_w), 2):
+        ANIM_PRESET_ID[(_c, _ANIM_PREFIX[_c] + _w[_i])] = int(_w[_i + 1])
+ANIM_SUBTYPE = {"from-top": 1, "from-right": 2, "from-top-right": 3, "from-bottom": 4, "horizontal": 5,
+                "from-bottom-right": 6, "from-left": 8, "from-top-left": 9, "vertical": 10,
+                "from-bottom-left": 12, "in": 16, "vertical-in": 21, "horizontal-in": 26, "out": 32,
+                "out-from-screen-center": 36, "vertical-out": 37, "horizontal-out": 42, "in-slightly": 272,
+                "out-slightly": 288, "in-from-screen-center": 528}
+ODF_BEHAVIOUR = {"set": "set", "animate": "anim", "animateMotion": "motion", "animateColor": "color",
+                 "transitionFilter": "filter", "audio": "audio", "command": "cmd"}
+PPTX_BEHAVIOUR = {"set": "set", "anim": "anim", "animMotion": "motion", "animClr": "color", "animRot": "rot",
+                  "animScale": "scale", "animEffect": "filter", "audio": "audio", "cmd": "cmd", "video": "video"}
+BEHAVIOUR_WORD = {"set": "show/hide", "anim": "property change", "motion": "movement", "color": "colour change",
+                  "rot": "rotation", "scale": "resize", "filter": "fade/wipe", "audio": "sound", "cmd": "command",
+                  "video": "video", "translate": "movement", "skew": "skew", "physics": "physics movement",
+                  "other": "other"}
+XML_ID = "{http://www.w3.org/XML/1998/namespace}id"
+
+
+def odf_time_ms(v):
+    """ODF/SMIL time ('1.5s', '500ms', 'PT1.5S', '0:01.5') -> milliseconds, else None ('indefinite', events)."""
+    if v is None:
+        return None
+    v = v.strip()
+    m = re.match(r"^([+-]?\d+(?:\.\d*)?|[+-]?\.\d+)(h|min|s|ms)?$", v)
+    if m:
+        mult = {"h": 3600000.0, "min": 60000.0, "s": 1000.0, "ms": 1.0}.get(m.group(2) or "s")
+        return int(round(float(m.group(1)) * mult))
+    m = re.match(r"^P(?:\d+D)?T(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?$", v, re.I)
+    if m and any(m.groups()):
+        h, mi, s = (float(g or 0) for g in m.groups())
+        return int(round(((h * 60 + mi) * 60 + s) * 1000))
+    m = re.match(r"^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$", v)
+    if m:
+        return int(round(((float(m.group(1) or 0) * 60 + float(m.group(2))) * 60 + float(m.group(3))) * 1000))
+    return None
+
+
+def expected_preset(cls, preset_id, sub):
+    """(presetID, presetSubtype) LibreOffice writes - and PowerPoint expects - for an Impress preset."""
+    pid = None
+    if preset_id:
+        if preset_id.startswith("ppt_"):
+            tail = preset_id.rsplit("_", 1)[-1]
+            pid = int(tail) if tail.isdigit() else None
+        else:
+            pid = ANIM_PRESET_ID.get((cls, preset_id))
+    if not sub:
+        return pid, None
+    if cls in ("entr", "exit") and pid != 21:
+        special = {5: {"downward": 5, "across": 10}, 17: {"across": 10},
+                   18: {"right-to-top": 3, "right-to-bottom": 6, "left-to-top": 9, "left-to-bottom": 12}}
+        if sub in special.get(pid, {}):
+            return pid, special[pid][sub]
+        if sub in ANIM_SUBTYPE:
+            return pid, ANIM_SUBTYPE[sub]
+    return pid, int(sub) if sub.isdigit() else 0
+
+
+def preset_word(preset_id):
+    if not preset_id:
+        return "custom effect"
+    w = re.sub(r"^(ooo-(entrance|exit|emphasis|motionpath)-|ppt_)", "", preset_id)
+    return "'%s'" % w.replace("-", " ").replace("_", " ").capitalize()
+
+
+def _odf_leaves(node, offset, out):
+    for c in node:
+        t = local(c.tag)
+        if not c.tag.startswith("{%s}" % NS["anim"]) and t != "animatePhysics":
+            continue
+        b = odf_time_ms(ga(c, "smil", "begin")) or 0
+        if t in ("par", "seq", "iterate"):
+            _odf_leaves(c, offset + b, out)
+            continue
+        if t == "animateTransform":
+            st = ga(c, "svg", "type") or ""
+            kind = {"rotate": "rot", "scale": "scale", "translate": "translate"}.get(st, "skew")
+        elif t == "animatePhysics":
+            kind = "physics"
+        else:
+            kind = ODF_BEHAVIOUR.get(t, "other")
+        rc = ga(c, "smil", "repeatCount")
+        out.append({"kind": kind, "begin": offset + b, "dur": odf_time_ms(ga(c, "smil", "dur")),
+                    "target": ga(c, "smil", "targetElement"), "sub": ga(c, "anim", "sub-item"),
+                    "attr": ga(c, "smil", "attributeName"), "el": c,
+                    "accel": float(ga(c, "smil", "accelerate") or 0), "decel": float(ga(c, "smil", "decelerate") or 0),
+                    "autorev": ga(c, "smil", "autoReverse") == "true",
+                    "repeat": rc if rc in (None, "indefinite") else
+                    (int(round(float(rc) * 1000)) if re.match(r"^\d+(\.\d+)?$", rc) else None)})
+
+
+def _odf_effect(node, trigger):
+    cls = ANIM_CLASS.get(ga(node, "presentation", "preset-class"))
+    preset = ga(node, "presentation", "preset-id")
+    sub = ga(node, "presentation", "preset-sub-type")
+    leaves = []
+    _odf_leaves(node, 0, leaves)
+    target = ga(node, "smil", "targetElement") or next((x["target"] for x in leaves if x["target"]), None)
+    sub_item = ga(node, "anim", "sub-item") or next((x["sub"] for x in leaves if x["sub"]), None)
+    it = None
+    if local(node.tag) == "iterate":
+        it = {"by-word": "wd", "by-letter": "lt"}.get(ga(node, "anim", "iterate-type") or "", "el")
+    ends = [x["begin"] + x["dur"] for x in leaves if x["dur"] is not None]
+    rc = ga(node, "smil", "repeatCount")
+    rd = ga(node, "smil", "repeatDur")
+    pid, psub = expected_preset(cls, preset, sub)
+    return {"trigger": trigger, "cls": cls, "preset": preset, "sub": sub, "pid": pid, "psub": psub,
+            "node": ANIM_NODE.get(ga(node, "presentation", "node-type")), "target": target,
+            "text_only": sub_item == "text", "delay": odf_time_ms(ga(node, "smil", "begin")) or 0,
+            "dur": max(ends) if ends else None,
+            "repeat": rc if rc in (None, "indefinite") else
+            (int(round(float(rc) * 1000)) if re.match(r"^\d+(\.\d+)?$", rc) else None),
+            "repeat_dur": rd, "end": ga(node, "smil", "end"),
+            "rewind": ga(node, "smil", "fill") == "remove", "autorev": ga(node, "smil", "autoReverse") == "true",
+            "accel": float(ga(node, "smil", "accelerate") or 0), "decel": float(ga(node, "smil", "decelerate") or 0),
+            "iterate": it, "interval": odf_time_ms(ga(node, "anim", "iterate-interval")),
+            "kinds": sorted(x["kind"] for x in leaves), "group": ga(node, "presentation", "group-id"),
+            "leaves": leaves, "el": node}
+
+
+def odp_timing(page):
+    """Effects of one Impress page in play order, and the transition length (ms) if stored in the timing."""
+    effects, trans_ms = [], None
+    root = next((c for c in page if c.tag == q("anim", "par") and
+                 ga(c, "presentation", "node-type") == "timing-root"), None)
+    if root is None:
+        return effects, trans_ms
+    for k, seq in enumerate(root):
+        nt = ga(seq, "presentation", "node-type")
+        if seq.tag == q("anim", "par") and (ga(seq, "smil", "begin") or "").endswith(".begin"):
+            tf = seq.find(q("anim", "transitionFilter"))       # Impress reads only the first child
+            if k == 0 and tf is not None and odf_time_ms(ga(tf, "smil", "dur")) is not None:
+                trans_ms = odf_time_ms(ga(tf, "smil", "dur"))
+            continue
+        if nt not in ("main-sequence", "interactive-sequence"):
+            continue
+        trigger = None
+        if nt == "interactive-sequence":
+            # Impress keeps the trigger ("<shape id>.click") on each click group; older files on the sequence
+            for b in [ga(seq, "smil", "begin")] + [ga(c, "smil", "begin") for c in seq]:
+                m = re.match(r"^(.+)\.click(?:[+-].*)?$", b or "")
+                if m:
+                    trigger = m.group(1)
+                    break
+            trigger = trigger or "?"
+        for node in seq.iter():
+            if node is not seq and local(node.tag) in ("par", "iterate") and \
+                    ga(node, "presentation", "node-type") in ANIM_NODE:
+                effects.append(_odf_effect(node, trigger))
+    return effects, trans_ms
+
+
+def _ppt_delay(ctn):
+    st = ctn.find(q("p", "stCondLst")) if ctn is not None else None
+    for c in (st if st is not None else []):
+        d = c.get("delay")
+        if d and d.lstrip("-").isdigit() and c.get("evt") is None:
+            return int(d)
+    return 0
+
+
+def _ppt_leaves(ctn, offset, out):
+    cl = ctn.find(q("p", "childTnLst")) if ctn is not None else None
+    for b in (cl if cl is not None else []):
+        t = local(b.tag)
+        if t in ("par", "seq", "excl"):
+            inner = b.find(q("p", "cTn"))
+            _ppt_leaves(inner, offset + _ppt_delay(inner), out)
+            continue
+        if t not in PPTX_BEHAVIOUR:
+            continue
+        cb = b.find(q("p", "cMediaNode") if t in ("audio", "video") else q("p", "cBhvr"))
+        ct = cb.find(q("p", "cTn")) if cb is not None else None
+        d = ct.get("dur") if ct is not None else None
+        sp = cb.find(q("p", "tgtEl") + "/" + q("p", "spTgt")) if cb is not None else None
+        prg = sp.find(".//" + q("p", "pRg")) if sp is not None else None
+        rc = ct.get("repeatCount") if ct is not None else None
+        out.append({"kind": PPTX_BEHAVIOUR[t], "begin": offset + _ppt_delay(ct),
+                    "dur": int(d) if d and d.isdigit() else None, "ctn": ct,
+                    "accel": int(ct.get("accel", "0")) / 100000.0 if ct is not None else 0.0,
+                    "decel": int(ct.get("decel", "0")) / 100000.0 if ct is not None else 0.0,
+                    "autorev": ct is not None and ct.get("autoRev") in ("1", "true"),
+                    "repeat": rc if rc in (None, "indefinite") else (int(rc) if rc.isdigit() else None),
+                    "spid": sp.get("spid") if sp is not None else None,
+                    "para": int(prg.get("st", "0")) if prg is not None else None,
+                    "text_only": sp is not None and sp.find(q("p", "txEl")) is not None and prg is None,
+                    "el": b})
+
+
+def pptx_timing(root):
+    """Effects of one PowerPoint slide (its XML root) in play order."""
+    effects = []
+    tm = root.find(q("p", "timing"))
+    top = tm.find(q("p", "tnLst") + "/" + q("p", "par") + "/" + q("p", "cTn")) if tm is not None else None
+    cl = top.find(q("p", "childTnLst")) if top is not None else None
+    for seq in (cl if cl is not None else []):
+        if seq.tag != q("p", "seq"):
+            continue
+        sc = seq.find(q("p", "cTn"))
+        if sc is None or sc.get("nodeType") not in ("mainSeq", "interactiveSeq"):
+            continue
+        trigger = None
+        if sc.get("nodeType") == "interactiveSeq":
+            sp = sc.find(".//" + q("p", "stCondLst") + "/" + q("p", "cond") + "/" + q("p", "tgtEl") +
+                         "/" + q("p", "spTgt"))
+            trigger = sp.get("spid") if sp is not None else "?"
+        for ct in sc.iter(q("p", "cTn")):
+            if ct is sc or ct.get("nodeType") not in ANIM_NODE_WORD:
+                continue
+            leaves = []
+            _ppt_leaves(ct, 0, leaves)
+            tg = next((x for x in leaves if x["spid"]), None)
+            itx = ct.find(q("p", "iterate"))
+            ends = [x["begin"] + x["dur"] for x in leaves if x["dur"] is not None]
+            rc = ct.get("repeatCount")
+            pid, psub = ct.get("presetID"), ct.get("presetSubtype")
+            effects.append({
+                "trigger": trigger, "cls": ct.get("presetClass"),
+                "pid": int(pid) if pid and pid.isdigit() else None,
+                "psub": int(psub) if psub and psub.isdigit() else None,
+                "node": ct.get("nodeType"), "spid": tg["spid"] if tg else None,
+                "para": tg["para"] if tg else None, "text_only": bool(tg and tg["text_only"]),
+                "delay": _ppt_delay(ct), "dur": max(ends) if ends else None,
+                "repeat": rc if rc in (None, "indefinite") else (int(rc) if rc.isdigit() else None),
+                "end": ct.find(q("p", "endCondLst")) is not None,
+                "rewind": ct.get("fill") == "remove", "autorev": ct.get("autoRev") in ("1", "true"),
+                "accel": int(ct.get("accel", "0")) / 100000.0, "decel": int(ct.get("decel", "0")) / 100000.0,
+                "iterate": (itx.get("type", "el") if itx is not None else None),
+                "kinds": sorted(x["kind"] for x in leaves), "grp": ct.get("grpId"), "leaves": leaves,
+                "el": ct, "seq": seq})
+    return effects
+
+
+def odp_id_map(oslide):
+    """Impress object/paragraph id -> (scan record, paragraph index or None)."""
+    m = {}
+    for e in oslide["elems"]:
+        el = e["el"]
+        for a in (ga(el, "draw", "id"), el.get(XML_ID)):
+            if a:
+                m[a] = (e, None)
+        if e["kind"] in ("table", "image", "media", "chart", "math", "ole", "group", "3d"):
+            continue
+        for i, (p_el, _lvl) in enumerate(odf_paragraphs(el)):
+            for a in (p_el.get(XML_ID), ga(p_el, "text", "id")):
+                if a:
+                    m[a] = (e, i)
+    return m
+
+
+def _fx_label(fx, names):
+    """'entrance 'Fly in' (on click) on 'Title 1', paragraph 2'."""
+    shape = names.get(fx.get("_key")) or "an object"
+    para = " paragraph %d" % (fx["_para"] + 1) if fx.get("_para") is not None else ""
+    return "%s %s (%s) on %s%s" % (ANIM_CLASS_WORD.get(fx["cls"], fx["cls"] or "custom"), preset_word(fx.get("preset")),
+                                   ANIM_NODE_WORD.get(fx["node"], fx["node"] or "?"), shape, para)
+
+
+def _sec(ms):
+    return "%g s" % round((ms or 0) / 1000.0, 3)
+
+
+def _repeat_word(r):
+    if r is None:
+        return "none"
+    if r == "indefinite":
+        return "until end of slide"
+    return "%g times" % (r / 1000.0)
+
+
+def compare_effects(o_fx, p_fx):
+    """Differences (plain words) between one Impress effect and the PowerPoint effect paired with it."""
+    d = []
+    if o_fx["cls"] != p_fx["cls"]:
+        d.append("type %s became %s" % (ANIM_CLASS_WORD.get(o_fx["cls"], o_fx["cls"]),
+                                        ANIM_CLASS_WORD.get(p_fx["cls"], p_fx["cls"])))
+    if o_fx["pid"] is not None and o_fx["pid"] != p_fx["pid"]:
+        d.append("PowerPoint effect number %s instead of %s" % (p_fx["pid"], o_fx["pid"]))
+    if o_fx["psub"] is not None and o_fx["psub"] != (p_fx["psub"] or 0):
+        d.append("direction/variant %s instead of %s" % (p_fx["psub"], o_fx["psub"]))
+    if o_fx["node"] != p_fx["node"]:
+        d.append("starts %s instead of %s" % (ANIM_NODE_WORD.get(p_fx["node"], p_fx["node"]),
+                                              ANIM_NODE_WORD.get(o_fx["node"], o_fx["node"])))
+    if o_fx.get("_spid") != p_fx["spid"]:
+        d.append("acts on a different object")
+    elif o_fx.get("_para") != p_fx["para"]:
+        d.append("acts on paragraph %s instead of %s" % (
+            "(all)" if p_fx["para"] is None else p_fx["para"] + 1,
+            "(all)" if o_fx.get("_para") is None else o_fx["_para"] + 1))
+    if abs(o_fx["delay"] - p_fx["delay"]) > 1:
+        d.append("delay %s instead of %s" % (_sec(p_fx["delay"]), _sec(o_fx["delay"])))
+    if o_fx["dur"] is not None and (p_fx["dur"] is None or abs(o_fx["dur"] - p_fx["dur"]) > 1):
+        d.append("duration %s instead of %s" % (_sec(p_fx["dur"]), _sec(o_fx["dur"])))
+    if o_fx["repeat"] != p_fx["repeat"] and not (o_fx["repeat"] in (None, 1000) and p_fx["repeat"] in (None, 1000)):
+        d.append("repeat %s instead of %s" % (_repeat_word(p_fx["repeat"]), _repeat_word(o_fx["repeat"])))
+    if o_fx["rewind"] != p_fx["rewind"]:
+        d.append("'rewind when done' %s" % ("lost" if o_fx["rewind"] else "added"))
+    if o_fx["autorev"] != p_fx["autorev"]:
+        d.append("'auto-reverse' %s" % ("lost" if o_fx["autorev"] else "added"))
+    if abs(o_fx["accel"] - p_fx["accel"]) > 0.005 or abs(o_fx["decel"] - p_fx["decel"]) > 0.005:
+        d.append("accelerate/decelerate %g/%g instead of %g/%g" % (p_fx["accel"], p_fx["decel"],
+                                                                 o_fx["accel"], o_fx["decel"]))
+    if (o_fx["iterate"] or "el") != (p_fx["iterate"] or "el") and (o_fx["iterate"] or p_fx["iterate"]):
+        w = {"wd": "word by word", "lt": "letter by letter", "el": "all at once"}
+        d.append("text animates %s instead of %s" % (w.get(p_fx["iterate"] or "el"), w.get(o_fx["iterate"] or "el")))
+    lw = set()
+    for a, b in _leaf_pairs(o_fx, p_fx):
+        if abs(a["accel"] - b["accel"]) > 0.005 or abs(a["decel"] - b["decel"]) > 0.005:
+            lw.add("acceleration")
+        if a["autorev"] != b["autorev"]:
+            lw.add("auto-reverse")
+        if a["repeat"] != b["repeat"] and not (a["repeat"] in (None, 1000) and b["repeat"] in (None, 1000)):
+            lw.add("repeat")
+        if a["dur"] is not None and b["dur"] is not None and abs(a["dur"] - b["dur"]) > 1 and a["kind"] != "set":
+            lw.add("timing")
+    if lw:
+        d.append("%s of single animation steps differ" % "/".join(sorted(lw)))
+    ok, pk = list(o_fx["kinds"]), list(p_fx["kinds"])
+    if ok != pk:
+        lost = [k for k in ok if k not in pk or ok.count(k) > pk.count(k)]
+        if lost:
+            d.append("lost part of the effect (%s)" % ", ".join(sorted({BEHAVIOUR_WORD.get(k, k) for k in lost})))
+        elif len(pk) != len(ok):
+            d.append("has %d animation steps instead of %d" % (len(pk), len(ok)))
+    return d
+
+
+def _leaf_pairs(o_fx, p_fx):
+    """Pair the animation steps of two matched effects, in order, by kind."""
+    a, b = o_fx.get("leaves") or [], p_fx.get("leaves") or []
+    sm = difflib.SequenceMatcher(None, [x["kind"] for x in a], [x["kind"] for x in b], autojunk=False)
+    out = []
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            out += list(zip(a[i1:i2], b[j1:j2]))
+    return out
+
+
+def timing_pairs(oslide, pslide, pairs, proot):
+    """Pair the Impress effects of a slide with PowerPoint's; returns (pairs, missing, extra, names)."""
+    o_fx, _tr = odp_timing(oslide["page"])
+    p_fx = pptx_timing(proot)
+    idm = odp_id_map(oslide)
+    to_p = {id(o): p for o, p in pairs}
+    names = {}
+    for o, p in pairs:
+        names[str(p["id"])] = o["name"] or p["name"] or ("a %s" % o["kind"])
+    for fx in o_fx:
+        e, para = idm.get(fx["target"] or "", (None, None))
+        p = to_p.get(id(e)) if e is not None else None
+        fx["_spid"] = str(p["id"]) if p is not None else None
+        fx["_key"] = fx["_spid"]
+        fx["_para"] = para
+        if fx["trigger"]:
+            te, _ = idm.get(fx["trigger"], (None, None))
+            tp = to_p.get(id(te)) if te is not None else None
+            fx["_trig"] = str(tp["id"]) if tp is not None else "?" + fx["trigger"]
+        else:
+            fx["_trig"] = None
+    for fx in p_fx:
+        fx["_key"] = fx["spid"]
+        fx["_para"] = fx["para"]
+        fx["_trig"] = fx["trigger"]
+    out, missing, extra = [], [], []
+    for trig in sorted({f["_trig"] or "" for f in o_fx} | {f["_trig"] or "" for f in p_fx}):
+        a = [f for f in o_fx if (f["_trig"] or "") == trig]
+        b = [f for f in p_fx if (f["_trig"] or "") == trig]
+        sa = [(f["cls"], f["_spid"], f["_para"]) for f in a]
+        sb = [(f["cls"], f["spid"], f["para"]) for f in b]
+        sm = difflib.SequenceMatcher(None, sa, sb, autojunk=False)
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal" or (op == "replace" and i2 - i1 == j2 - j1):
+                out += list(zip(a[i1:i2], b[j1:j2]))
+            else:
+                missing += a[i1:i2]
+                extra += b[j1:j2]
+    return out, missing, extra, names, o_fx, p_fx
+
+
+def odp_transition(doc, page, trans_ms):
+    """Impress slide transition: dict(kind, ms, auto_ms) or None."""
+    typ = doc.page_prop(page, "smil", "type")
+    style = doc.page_prop(page, "presentation", "transition-style")
+    kind = None
+    if typ and typ != "none":
+        kind = "%s/%s" % (typ, doc.page_prop(page, "smil", "subtype") or "")
+    elif style and style != "none":
+        kind = style
+    auto = None
+    if doc.page_prop(page, "presentation", "transition-type") == "automatic":
+        auto = odf_time_ms(doc.page_prop(page, "presentation", "duration"))
+    sound = doc.page_sound(page)
+    if kind is None and auto is None and sound is None:
+        return None
+    ms = trans_ms
+    if ms is None and kind is not None:          # older files: only a speed word (measured on 6.4-24.2)
+        sp = doc.page_prop(page, "presentation", "transition-speed") or "medium"
+        ms = {"fast": 1000, "slow": 3000}.get(sp, 2000)
+    return {"kind": kind, "ms": ms, "auto_ms": auto, "sound": sound}
+
+
+def pptx_transition(proot):
+    """PowerPoint slide transition: dict(kind, ms, auto_ms) or None (the p14 choice wins, as in PowerPoint)."""
+    tr = None
+    for ac in proot.findall(q("mc", "AlternateContent")):
+        ch = ac.find(q("mc", "Choice") + "/" + q("p", "transition"))
+        if ch is not None:
+            tr = ch
+            break
+    if tr is None:
+        tr = proot.find(q("p", "transition"))
+    if tr is None:
+        return None
+    kids = [local(c.tag) for c in tr if local(c.tag) not in ("sndAc", "extLst")]
+    ms = None
+    for k, v in tr.attrib.items():
+        if k.endswith("}dur") and v.isdigit():
+            ms = int(v)
+    if ms is None:
+        ms = {"fast": 500, "med": 750, "slow": 1000}.get(tr.get("spd", "fast"), 500)
+    adv = tr.get("advTm")
+    snd = tr.find(q("p", "sndAc") + "/" + q("p", "stSnd") + "/" + q("p", "snd"))
+    return {"kind": kids[0] if kids else None, "ms": ms, "auto_ms": int(adv) if adv and adv.isdigit() else None,
+            "click": tr.get("advClick", "1") not in ("0", "false"),
+            "sound": snd.get(q("r", "embed")) if snd is not None else None}
+
+
+def _ser_fragment(el) -> str:
+    for pfx in ("p", "a", "r", "mc", "p14"):
+        ET.register_namespace(pfx, NS[pfx])
+    return ET.tostring(el, encoding="unicode")
+
+
+def _set_attr_or_drop(el, name, value):
+    if value is None:
+        el.attrib.pop(name, None)
+    else:
+        el.set(name, value)
+
+
+def _pct(v):
+    return None if not v else str(int(round(v * 100000)))
+
+
+def _repeat_attr(r):
+    return None if r in (None, 1000) else ("indefinite" if r == "indefinite" else str(int(r)))
+
+
+_CTN_ORDER = ("stCondLst", "endCondLst", "endSync", "iterate", "childTnLst", "subTnLst")
+
+
+def _ctn_insert(ctn, child):
+    """Insert a child into a p:cTn at its schema position."""
+    rank = _CTN_ORDER.index(local(child.tag))
+    for i, c in enumerate(list(ctn)):
+        if local(c.tag) in _CTN_ORDER and _CTN_ORDER.index(local(c.tag)) > rank:
+            ctn.insert(i, child)
+            return
+    ctn.append(child)
+
+
+def _set_delay(ctn, ms):
+    st = ctn.find(q("p", "stCondLst"))
+    if st is None:
+        st = ET.Element(q("p", "stCondLst"))
+        _ctn_insert(ctn, st)
+    for c in st.findall(q("p", "cond")):
+        d = c.get("delay")
+        if c.get("evt") is None and d and d.lstrip("-").isdigit():
+            c.set("delay", str(int(ms)))
+            return
+    ET.SubElement(st, q("p", "cond"), {"delay": str(int(ms))})
+
+
+def _trigger_cond(parent_tag, spid):
+    cond = ET.Element(q("p", "cond"), {"evt": "onClick", "delay": "0"})
+    tg = ET.SubElement(cond, q("p", "tgtEl"))
+    ET.SubElement(tg, q("p", "spTgt"), {"spid": spid})
+    lst = ET.Element(q("p", parent_tag))
+    lst.append(cond)
+    return lst
+
+
+def _canon_interactive(seq, spid):
+    """Rewrite a click-trigger sequence in the form PowerPoint itself writes: the sequence starts when the
+    trigger is clicked, its first group runs at once, every further click on the trigger runs the next group."""
+    changed = False
+    for k, v in (("concurrent", "1"), ("nextAc", "seek")):
+        if seq.get(k) != v:
+            seq.set(k, v)
+            changed = True
+    ct = seq.find(q("p", "cTn"))
+    for k, v in (("restart", "whenNotActive"), ("fill", "hold"), ("evtFilter", "cancelBubble")):
+        if ct.get(k) != v:
+            ct.set(k, v)
+            changed = True
+    old = ct.find(q("p", "stCondLst"))
+    want = _trigger_cond("stCondLst", spid)
+    if old is None or _ser_fragment(old) != _ser_fragment(want):
+        if old is not None:
+            ct.remove(old)
+        _ctn_insert(ct, want)
+        changed = True
+    if ct.find(q("p", "endSync")) is None:
+        es = ET.Element(q("p", "endSync"), {"evt": "end", "delay": "0"})
+        ET.SubElement(es, q("p", "rtn"), {"val": "all"})
+        _ctn_insert(ct, es)
+        changed = True
+    cl = ct.find(q("p", "childTnLst"))
+    for k, par in enumerate(cl.findall(q("p", "par")) if cl is not None else []):
+        pc = par.find(q("p", "cTn"))
+        if pc is None:
+            continue
+        st = pc.find(q("p", "stCondLst"))
+        conds = st.findall(q("p", "cond")) if st is not None else []
+        want_delay = "0" if k == 0 else "indefinite"
+        if len(conds) == 1 and conds[0].get("delay") == want_delay and conds[0].get("evt") is None and len(conds[0]) == 0:
+            continue
+        if st is not None:
+            pc.remove(st)
+        st = ET.Element(q("p", "stCondLst"))
+        ET.SubElement(st, q("p", "cond"), {"delay": want_delay})
+        _ctn_insert(pc, st)
+        changed = True
+    nxt = seq.find(q("p", "nextCondLst"))
+    want = _trigger_cond("nextCondLst", spid)
+    if seq.find(q("p", "prevCondLst")) is not None or nxt is None or _ser_fragment(nxt) != _ser_fragment(want):
+        for tag in ("prevCondLst", "nextCondLst"):
+            for e in seq.findall(q("p", tag)):
+                seq.remove(e)
+        seq.append(want)
+        changed = True
+    return changed
+
+
+def _repair_effect(o, p):
+    """Make one PowerPoint effect carry the Impress effect's settings; returns what was changed."""
+    ct, done = p["el"], set()
+    if o["cls"] and o["cls"] != p["cls"]:
+        ct.set("presetClass", o["cls"])
+        done.add("effect type")
+    if o["pid"] is not None and o["pid"] != p["pid"]:
+        ct.set("presetID", str(o["pid"]))
+        done.add("effect name")
+    if o["psub"] is not None and o["psub"] != (p["psub"] or 0):
+        ct.set("presetSubtype", str(o["psub"]))
+        done.add("direction")
+    if o["node"] and o["node"] != p["node"]:
+        ct.set("nodeType", o["node"])
+        done.add("start")
+    if abs(o["delay"] - p["delay"]) > 1:
+        _set_delay(ct, o["delay"])
+        done.add("delay")
+    if o["repeat"] != p["repeat"] and not (o["repeat"] in (None, 1000) and p["repeat"] in (None, 1000)):
+        _set_attr_or_drop(ct, "repeatCount", _repeat_attr(o["repeat"]))
+        done.add("repeat")
+    if o["rewind"] != p["rewind"]:
+        ct.set("fill", "remove" if o["rewind"] else "hold")
+        done.add("rewind")
+    if o["autorev"] != p["autorev"]:
+        _set_attr_or_drop(ct, "autoRev", "1" if o["autorev"] else None)
+        done.add("auto-reverse")
+    if abs(o["accel"] - p["accel"]) > 0.005 or abs(o["decel"] - p["decel"]) > 0.005:
+        _set_attr_or_drop(ct, "accel", _pct(o["accel"]))
+        _set_attr_or_drop(ct, "decel", _pct(o["decel"]))
+        done.add("acceleration")
+    if o["iterate"] and (p["iterate"] or "el") != o["iterate"]:
+        itx = ct.find(q("p", "iterate"))
+        if itx is None:
+            itx = ET.Element(q("p", "iterate"))
+            ET.SubElement(itx, q("p", "tmAbs"), {"val": str(o.get("interval") or 0)})
+            _ctn_insert(ct, itx)
+        itx.set("type", o["iterate"])
+        done.add("text build")
+    for a, b in _leaf_pairs(o, p):
+        lc = b.get("ctn")
+        if lc is None:
+            continue
+        if abs(a["accel"] - b["accel"]) > 0.005 or abs(a["decel"] - b["decel"]) > 0.005:
+            _set_attr_or_drop(lc, "accel", _pct(a["accel"]))
+            _set_attr_or_drop(lc, "decel", _pct(a["decel"]))
+            done.add("acceleration")
+        if a["autorev"] != b["autorev"]:
+            _set_attr_or_drop(lc, "autoRev", "1" if a["autorev"] else None)
+            done.add("auto-reverse")
+        if a["repeat"] != b["repeat"] and not (a["repeat"] in (None, 1000) and b["repeat"] in (None, 1000)):
+            _set_attr_or_drop(lc, "repeatCount", _repeat_attr(a["repeat"]))
+            done.add("repeat")
+        if a["dur"] is not None and b["dur"] is not None and abs(a["dur"] - b["dur"]) > 1 and a["kind"] != "set":
+            lc.set("dur", str(int(a["dur"])))
+            done.add("duration")
+    return done
+
+
+def _transition_span(xml):
+    """(start, end) of the slide transition (plain or wrapped in mc:AlternateContent), or None."""
+    base = xml.find("</p:cSld>")
+    if base < 0:
+        return None
+    m = re.compile(r"<mc:AlternateContent\b(?:(?!</mc:AlternateContent>).)*?<p:transition\b.*?</mc:AlternateContent>",
+                   re.S).search(xml, base)
+    t = re.compile(r"<p:transition\b(?:[^>]*/>|.*?</p:transition>)", re.S).search(xml, base)
+    if m and (not t or m.start() <= t.start()):
+        return m.start(), m.end()
+    return (t.start(), t.end()) if t else None
+
+
+def _add_sound(tr, snd):
+    """Give a p:transition its start sound (rid, name) if it has none."""
+    if snd is None or tr.find(q("p", "sndAc")) is not None:
+        return
+    ac = ET.Element(q("p", "sndAc"))
+    st = ET.SubElement(ac, q("p", "stSnd"))
+    ET.SubElement(st, q("p", "snd"), {q("r", "embed"): snd[0], "name": snd[1]})
+    ext = tr.find(q("p", "extLst"))
+    if ext is not None:
+        tr.insert(list(tr).index(ext), ac)
+    else:
+        tr.append(ac)
+
+
+def _transition_xml(proot, ms, auto_ms, snd=None):
+    """PowerPoint transition XML with this length (ms), auto-advance time and sound, keeping the effect."""
+    choice = plain = None
+    for ac in proot.findall(q("mc", "AlternateContent")):
+        ch = ac.find(q("mc", "Choice") + "/" + q("p", "transition"))
+        if ch is not None:
+            choice = ch
+            plain = ac.find(q("mc", "Fallback") + "/" + q("p", "transition"))
+    if choice is None:
+        plain = proot.find(q("p", "transition"))
+    if plain is None and choice is None:
+        return None
+    spd = "fast" if ms <= 500 else ("med" if ms < 1000 else "slow")
+    out = []
+    for tr in (choice, plain):
+        if tr is None:
+            out.append(None)
+            continue
+        tr.set("spd", spd)
+        _set_attr_or_drop(tr, "advTm", str(int(auto_ms)) if auto_ms is not None else None)
+        tr.attrib.pop("{%s}dur" % NS["p14"], None)
+        _add_sound(tr, snd)
+        out.append(tr)
+    choice, plain = out
+    if ms in (500, 750, 1000):
+        if choice is None:
+            return _ser_fragment(plain)
+    else:
+        if choice is None:
+            choice = ET.fromstring(_ser_fragment(plain))
+        choice.set("{%s}dur" % NS["p14"], str(int(ms)))
+    if plain is None:                      # a PowerPoint 2010+ effect only: keep a simple fade for 2007
+        plain = ET.Element(q("p", "transition"), {"spd": spd})
+        if auto_ms is not None:
+            plain.set("advTm", str(int(auto_ms)))
+        ET.SubElement(plain, q("p", "fade"))
+        _add_sound(plain, snd)
+    ch = _ser_fragment(choice)
+    ch = re.sub(r'\sxmlns:p14="[^"]*"', "", ch)
+    return ('<mc:AlternateContent xmlns:mc="%s"><mc:Choice xmlns:p14="%s" Requires="p14">%s</mc:Choice>'
+            '<mc:Fallback>%s</mc:Fallback></mc:AlternateContent>' % (NS["mc"], NS["p14"], ch, _ser_fragment(plain)))
+
+
+def fix_animations(pkg: Package, doc: OdpDoc, oslides, pairs, rep: Report):
+    """Give every PowerPoint effect and slide transition the settings it has in Impress."""
+    if not oslides:
+        return
+    parts = pkg.slide_parts()
+    stats = {}
+    n_trig = n_trans = 0
+    media = {}                                   # sound bytes -> part name in the PPTX
+
+    def embed_sound(part, href):
+        """Embed a sound Impress plays (stored in the ODP or linked) -> (rid, name), or None."""
+        data = odp_picture_bytes(doc, {"href": href})
+        if not data:
+            return None
+        name = urllib.parse.unquote(os.path.basename(href)) or "sound.wav"
+        ext = os.path.splitext(name)[1].lower().lstrip(".") or "wav"
+        if data not in media:
+            media[data] = pkg.unique_name("ppt/media/sound%d." + ext)
+            pkg.add(media[data], data)
+            pkg.ensure_default_ct(ext, MEDIA_CT.get(ext, "audio/wav"))
+        target = os.path.relpath(media[data], os.path.dirname(part)).replace("\\", "/")
+        for rid, typ, tgt, mode in pkg.rels(part):
+            if typ == REL_AUDIO and tgt == target:
+                return rid, name
+        return pkg.add_rel(part, REL_AUDIO, target), name
+    for si, (oslide, part) in enumerate(zip(oslides, parts)):
+        if si >= len(pairs):
+            break
+        xml = pkg.text(part)
+        proot = ET.fromstring(xml)
+        changed = False
+        timing = proot.find(q("p", "timing"))
+        if timing is not None:
+            fx_pairs, _miss, _extra, _names, _ofx, p_fx = timing_pairs(oslide, None, pairs[si], proot)
+            next_id = [max([int(c.get("id")) for c in timing.iter(q("p", "cTn")) if (c.get("id") or "").isdigit()]
+                           or [0]) + 1]
+            for o, p in fx_pairs:
+                for w in _repair_effect(o, p):
+                    stats[w] = stats.get(w, 0) + 1
+                    changed = True
+                lost = [x for x in o.get("leaves", []) if x["kind"] == "audio"]
+                if lost and "audio" not in p["kinds"]:
+                    for x in lost:
+                        snd = embed_sound(part, ga(x["el"], "xlink", "href", "") or "")
+                        cl = p["el"].find(q("p", "childTnLst"))
+                        if snd is None or cl is None:
+                            continue
+                        au = ET.SubElement(cl, q("p", "audio"))
+                        mn = ET.SubElement(au, q("p", "cMediaNode"), {"vol": "80000"})
+                        ct = ET.SubElement(mn, q("p", "cTn"), {"id": str(next_id[0]), "fill": "hold"})
+                        next_id[0] += 1
+                        st = ET.SubElement(ct, q("p", "stCondLst"))
+                        ET.SubElement(st, q("p", "cond"), {"delay": str(int(x["begin"]))})
+                        tg = ET.SubElement(mn, q("p", "tgtEl"))
+                        ET.SubElement(tg, q("p", "sndTgt"), {q("r", "embed"): snd[0], "name": snd[1]})
+                        stats["sound"] = stats.get("sound", 0) + 1
+                        changed = True
+            for seq in {id(f["seq"]): f["seq"] for f in p_fx}.values():
+                sc = seq.find(q("p", "cTn"))
+                if sc.get("nodeType") == "mainSeq":
+                    for k, v in (("concurrent", "1"), ("nextAc", "seek")):
+                        if seq.get(k) is None:
+                            seq.set(k, v)
+                            changed = True
+                elif sc.get("nodeType") == "interactiveSeq":
+                    sp = sc.find(".//" + q("p", "stCondLst") + "/" + q("p", "cond") + "/" + q("p", "tgtEl") +
+                                 "/" + q("p", "spTgt"))
+                    if sp is not None and sp.get("spid") and _canon_interactive(seq, sp.get("spid")):
+                        n_trig += 1
+                        changed = True
+        if timing is not None:
+            # an effect whose only part LibreOffice could not export (physics) keeps an empty list:
+            # not allowed by the file format, PowerPoint would offer to "repair" the file
+            for parent in list(timing.iter()):
+                for c in list(parent):
+                    if local(c.tag) in ("childTnLst", "subTnLst") and len(c) == 0:
+                        parent.remove(c)
+                        changed = True
+        new_xml = xml
+        if changed:
+            span = re.search(r"<p:timing\b.*?</p:timing>", new_xml, re.S)
+            new_xml = new_xml[:span.start()] + _ser_fragment(timing) + new_xml[span.end():]
+        ot = odp_transition(doc, oslide["page"], odp_timing(oslide["page"])[1])
+        pt = pptx_transition(proot)
+        lost_snd = bool(ot and pt and ot["sound"] and not pt["sound"])
+        if ot and pt and ot["ms"] and (ot["ms"] != pt["ms"] or ot["auto_ms"] != pt["auto_ms"] or lost_snd):
+            span = _transition_span(new_xml)
+            snd = embed_sound(part, ot["sound"]) if lost_snd else None
+            tx = _transition_xml(ET.fromstring(xml), ot["ms"], ot["auto_ms"], snd)
+            if span and tx:
+                new_xml = new_xml[:span[0]] + tx + new_xml[span[1]:]
+                n_trans += 1
+        if new_xml != xml:
+            ET.fromstring(new_xml)
+            pkg.set_text(part, new_xml)
+    if stats:
+        words = ", ".join("%s (%d)" % (k, v) for k, v in sorted(stats.items()))
+        rep.add("ok", "Animations", "effect settings LibreOffice dropped or changed were restored: " + words)
+    if n_trig:
+        rep.add("ok", "Animations", "%d click-trigger sequence(s) rewritten the way PowerPoint stores them "
+                "(the effect starts when its trigger object is clicked)" % n_trig)
+    if n_trans:
+        rep.add("ok", "Transitions", "%d slide transition(s) given their Impress length/auto-advance time "
+                "back" % n_trans)
 
 
 # --------------------------------------------------------------------------- #
@@ -3420,6 +4404,59 @@ def compare_paragraphs(doc: OdpDoc, o, p, corr=None):
     return bad
 
 
+PHYSICS_NOTE = ("LibreOffice's 'physics' animations have no PowerPoint equivalent - give the object another "
+                "effect (for example a motion path) in Impress if it must move in PowerPoint")
+
+
+def compare_slide_timing(doc, oslide, pslide, pairs, pkg, si):
+    """Effect-by-effect and transition comparison of one slide -> (ok, total, tr_ok, tr_total, problems)."""
+    probs = []
+    proot = ET.fromstring(pkg.parts[pslide["part"]])
+    fxp, miss, extra, names, ofx, _pfx = timing_pairs(oslide, pslide, pairs, proot)
+    ok = 0
+    for a, b in fxp:
+        d = compare_effects(a, b)
+        if d and "physics" in a["kinds"]:
+            probs.append("slide %d: animation %s lost its movement - %s" % (si + 1, _fx_label(a, names), PHYSICS_NOTE))
+        elif d:
+            probs.append("slide %d: animation %s differs: %s" % (si + 1, _fx_label(a, names), "; ".join(d)))
+        else:
+            ok += 1
+    for a in miss:
+        why = " - " + PHYSICS_NOTE if (a["preset"] or "").startswith("libo-physics") else ""
+        probs.append("slide %d: animation %s is missing in the PPTX%s" % (si + 1, _fx_label(a, names), why))
+    for b in extra:
+        probs.append("slide %d: the PPTX has an extra %s animation that Impress does not have" %
+                     (si + 1, ANIM_CLASS_WORD.get(b["cls"], b["cls"] or "custom")))
+    ot = odp_transition(doc, oslide["page"], odp_timing(oslide["page"])[1])
+    pt = pptx_transition(proot)
+    t_tot = t_ok = 0
+    if ot:
+        t_tot = 1
+        if ot["kind"] and (pt is None or pt["kind"] is None):
+            probs.append("slide %d: the slide transition (%s) has no PowerPoint equivalent and was left out" %
+                         (si + 1, ot["kind"]))
+        elif pt is None:
+            probs.append("slide %d: automatic advance after %s is missing" % (si + 1, _sec(ot["auto_ms"])))
+        else:
+            d = []
+            if ot["kind"] and ot["ms"] is not None and abs(ot["ms"] - pt["ms"]) > 1:
+                d.append("lasts %s instead of %s" % (_sec(pt["ms"]), _sec(ot["ms"])))
+            if ot["auto_ms"] != pt["auto_ms"]:
+                d.append("advances %s instead of %s" % (
+                    "after " + _sec(pt["auto_ms"]) if pt["auto_ms"] is not None else "on click",
+                    "after " + _sec(ot["auto_ms"]) if ot["auto_ms"] is not None else "on click"))
+            if ot["sound"] is not None and not pt["sound"]:
+                d.append("its sound (%s) is missing" % urllib.parse.unquote(os.path.basename(ot["sound"])))
+            if d:
+                probs.append("slide %d: slide transition %s" % (si + 1, "; ".join(d)))
+            else:
+                t_ok = 1
+    elif pt is not None and pt["kind"]:
+        probs.append("slide %d: the PPTX has a slide transition that Impress does not have" % (si + 1))
+    return ok, len(ofx), t_ok, t_tot, probs
+
+
 def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, rep: Report):
     problems, notes_w = [], []
     if len(oslides) != len(pslides):
@@ -3435,7 +4472,7 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
     n_text = n_text_ok = n_cells = n_cells_ok = 0
     n_img = n_img_p = n_tab = n_chart = n_math = 0
     n_vals = n_vals_ok = 0
-    n_fx = n_fx_p = 0
+    n_fx = n_fx_p = n_tr = n_tr_ok = 0
     n_notes = n_notes_ok = 0
     n_pfmt = n_pfmt_ok = 0
     n_img_exact = n_gif = n_gif_ok = 0
@@ -3572,13 +4609,12 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
                 n_notes_ok += 1
             else:
                 problems.append("slide %d: speaker notes differ" % (si + 1))
-        n_fx += os_["effects"]
-        n_fx_p += ps["effects"]
-        if os_["effects"] != ps["effects"]:
-            problems.append("slide %d: %d animation effect(s) in ODP, %d in PPTX" %
-                            (si + 1, os_["effects"], ps["effects"]))
-        if os_["transition"] and not ps["transition"]:
-            notes_w.append("slide %d: slide transition not exported" % (si + 1))
+        a_ok, a_tot, t_ok, t_tot, a_probs = compare_slide_timing(doc, os_, ps, pairs, pkg, si)
+        n_fx += a_tot
+        n_fx_p += a_ok
+        n_tr += t_tot
+        n_tr_ok += t_ok
+        problems += a_probs
         if os_["hidden"] != ps["hidden"]:
             problems.append("slide %d: hidden/visible state differs" % (si + 1))
     parts = ["%d/%d slides" % (len(pslides), len(oslides)),
@@ -3597,7 +4633,9 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
         parts.append("%d equation(s)" % n_math)
     if n_notes:
         parts.append("%d/%d speaker notes" % (n_notes_ok, n_notes))
-    parts.append("%d/%d animation effects" % (n_fx_p, n_fx))
+    parts.append("%d/%d animation effects identical" % (n_fx_p, n_fx))
+    if n_tr:
+        parts.append("%d/%d slide transitions" % (n_tr_ok, n_tr))
     level = "ok" if not problems else "fail"
     rep.add(level, "CHECK 1", "content  " + ", ".join(parts))
     for pr in problems:
@@ -3955,9 +4993,12 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         safe("Autofit", note_autofit, pkg, rep)
         safe("Charts", fix_charts, pkg, rep)
         safe("Pictures", fix_pictures, pkg, doc, pairs, rep)
+        safe("Colours", fix_theme_colors, pkg, doc, pairs, rep)
         safe("Shapes", fix_shape_geometry, pkg, pairs, rep)
         safe("Images", fix_linked_images, pkg, doc, rep)
         safe("Media", fix_media, pkg, doc, oslides, pairs, rep, work)
+        safe("Animations", fix_animations, pkg, doc, oslides, pairs, rep)
+        safe("Tables", fix_table_grid, pkg, pairs, rep)
         safe("Geometry", fix_geometry, pkg, pairs, rep)
         # Visual reference: everything except the table line model, which LibreOffice ignores
         check_parts, check_order = dict(pkg.parts), list(pkg.order)
