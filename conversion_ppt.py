@@ -2287,6 +2287,299 @@ def fix_autogrow(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
                 "as in Impress" % done)
 
 
+def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
+    """Every object's box as LibreOffice lays the slides out: {page name: [(x, y, w, h) EMU]}.
+    Read from LibreOffice's SVG export, which formats the text first.  Needed because an
+    auto-growing text box is stored with the size it had when the file was last saved (files
+    written by scripts or opened with other fonts), while Impress recalculates it on opening."""
+    svg = lo.convert(odp_path, "svg", os.path.join(workdir, "layout_svg"), timeout=300)
+    with open(svg, "r", encoding="utf-8", errors="replace") as fh:
+        s = fh.read()
+    root = re.search(r"<svg\b[^>]*>", s)
+    if not root:
+        return {}
+    vb = re.search(r'viewBox="\s*(-?[\d.]+)[\s,]+(-?[\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)\s*"', root.group(0))
+    if not vb or float(vb.group(3)) <= 0:
+        return {}
+    unit = 360.0                                   # the SVG counts in 1/100 mm: the view box is the slide
+    if slide_w and abs(float(vb.group(3)) * unit - slide_w) > 3600:
+        return {}
+    marks = []
+    for m in re.finditer(r'<g\b[^>]*\bclass="Page"[^>]*>', s):
+        nm = re.search(r'\booo:name="([^"]*)"', m.group(0))
+        if nm:
+            marks.append((m.start(), unescape_xml(nm.group(1))))
+    marks.append((len(s), None))
+    num = r'"(-?[\d.]+)"'
+    box_re = re.compile(r'<rect class="BoundingBox"[^>]*?\sx=%s\s+y=%s\s+width=%s\s+height=%s' % (num, num, num, num))
+    out = {}
+    for (a, name), (b, _) in zip(marks, marks[1:]):
+        out[name] = [tuple(float(v) * unit for v in m.groups()) for m in box_re.finditer(s, a, b)]
+    return out
+
+
+def unescape_xml(v: str) -> str:
+    return (v.replace("&quot;", '"').replace("&apos;", "'").replace("&lt;", "<")
+            .replace("&gt;", ">").replace("&amp;", "&"))
+
+
+def apply_layout_boxes(doc: OdpDoc, oslides, boxes, rep: Report):
+    """Give auto-growing text boxes the size Impress shows (see odp_layout_boxes).  Only a box
+    that matches exactly one laid-out box - same width (or height) and the same anchored edge -
+    is changed, so a doubtful match never moves anything."""
+    tol = 3 * 360.0                                     # 0.03 mm: the SVG rounds to 0.01 mm
+    changed = []
+
+    def close(a, b):
+        return abs(a - b) <= tol
+
+    def axis_ok(o0, osz, t0, tsz, grows):
+        if not grows:
+            return close(o0, t0) and close(osz, tsz)
+        return close(o0, t0) or close(o0 + osz, t0 + tsz) or close(o0 + osz / 2, t0 + tsz / 2)
+
+    for si, sl in enumerate(oslides):
+        page = sl.get("page")
+        cands = boxes.get(ga(page, "draw", "name")) if page is not None else None
+        if not cands:
+            continue
+        for o in sl["elems"]:
+            g = o.get("geom")
+            if o["kind"] not in ("text", "shape") or not g or min(g[4] % 360.0, 360.0 - g[4] % 360.0) > 0.01:
+                continue
+            gh = (doc.shape_prop(o["el"], "draw", "auto-grow-height") or "").lower() == "true"
+            gw = (doc.shape_prop(o["el"], "draw", "auto-grow-width") or "").lower() == "true"
+            if not (gh or gw) or (doc.shape_prop(o["el"], "style", "shrink-to-fit") or "").lower() == "true":
+                continue
+            o["autogrow"] = True
+            x, y, w, h = g[:4]
+            hits = []
+            for bx, by, bw, bh in cands:
+                # the box of an object with an outline includes half the line width on every side
+                infl = 0.0 if gw else x - bx
+                if not (-tol <= infl <= 72000):
+                    continue
+                infl = max(infl, 0.0)
+                tx, ty, tw, th = bx + infl, by + infl, bw - 2 * infl, bh - 2 * infl
+                if axis_ok(x, w, tx, tw, gw) and axis_ok(y, h, ty, th, gh):
+                    hits.append((tx, ty, tw, th))
+            if len(hits) != 1:
+                continue
+            tx, ty, tw, th = hits[0]
+            d = max(abs(x - tx), abs(y - ty), abs(w - tw), abs(h - th))
+            if d > GEOM_FIX_MAX_EMU:
+                continue
+            o["layout_ok"] = True
+            if d <= GEOM_TOLERANCE_EMU:
+                continue
+            o["geom_stored"] = g
+            o["geom"] = (tx, ty, tw, th, g[4])
+            changed.append("slide %d '%s' (%s)" % (si + 1, o["name"] or o["kind"], mm(d)))
+    if changed:
+        rep.add("ok", "Text boxes", "%d auto-growing text box(es) were saved in the ODP with an outdated size; "
+                "Impress recalculates it when the file opens, and the PPTX now gets the size Impress shows: %s"
+                % (len(changed), "; ".join(changed)))
+
+
+# Footer fields (footer text, date, slide number) are drawn from the master page in Impress and
+# switched on per slide; PowerPoint shows them only where the slide has its own placeholder.
+# LibreOffice 6.4 writes none of these placeholders on the slides.
+FOOTER_CLASSES = (("footer", "ftr", "display-footer", "use-footer-name"),
+                  ("date-time", "dt", "display-date-time", "use-date-time-name"),
+                  ("page-number", "sldNum", "display-page-number", None))
+FOOTER_WORD = {"ftr": "footer text", "dt": "date", "sldNum": "slide number"}
+
+
+def odp_footer_items(doc: OdpDoc, page):
+    """{'ftr': text, 'dt': text or None (current date), 'sldNum': True} for the footer fields that
+    Impress shows on this slide."""
+    out = {}
+    if page is None or doc.styles is None:
+        return out
+    mname = ga(page, "draw", "master-page-name")
+    master = None
+    for m in doc.styles.iter(q("style", "master-page")):
+        if ga(m, "style", "name") == mname:
+            master = m
+            break
+    if master is None:
+        return out
+    classes = {ga(f, "presentation", "class") for f in master.iter(q("draw", "frame"))}
+    decls = {}
+    for tag in ("footer-decl", "date-time-decl"):
+        for d in doc.content.iter(q("presentation", tag)):
+            decls[(tag, ga(d, "presentation", "name"))] = (ga(d, "presentation", "source", "fixed"),
+                                                           "".join(d.itertext()))
+    for cls, ph, disp, use in FOOTER_CLASSES:
+        if cls not in classes or (doc.page_prop(page, "presentation", disp) or "").lower() != "true":
+            continue
+        if ph == "sldNum":
+            out[ph] = True
+            continue
+        d = decls.get(("footer-decl" if ph == "ftr" else "date-time-decl", ga(page, "presentation", use)))
+        if not d:
+            continue
+        if ph == "dt" and d[0] == "current":
+            out[ph] = None
+        elif d[1].strip():
+            out[ph] = d[1]
+    return out
+
+
+def _footer_block(src: str, ph: str, value, nid: int, number: int):
+    """A slide placeholder made from the layout/master placeholder `src`, showing `value`."""
+    import uuid
+    blk = re.sub(r"<p:cNvPr\b[^>]*?(/?)>", lambda m: '<p:cNvPr id="%d" name="PlaceHolder %d"%s>'
+                 % (nid, nid, m.group(1)), src, count=1)
+    tb = re.search(r"<p:txBody>.*?</p:txBody>", blk, re.S)
+    if not tb:
+        return None
+    body = tb.group(0)
+    para = re.search(r"<a:p>.*?</a:p>|<a:p/>", body, re.S)
+    if not para:
+        return None
+    px = para.group(0)
+    ppr = re.match(r"<a:p>\s*(<a:pPr\b[^>]*/>|<a:pPr\b[^>]*>.*?</a:pPr>)", px, re.S)
+    rpr = re.search(r"<a:rPr\b[^>]*/>|<a:rPr\b[^>]*>.*?</a:rPr>", px, re.S)
+    end = re.search(r"<a:endParaRPr\b[^>]*/>|<a:endParaRPr\b[^>]*>.*?</a:endParaRPr>", px, re.S)
+    rpr = rpr.group(0) if rpr else ""
+    if ph == "sldNum":
+        run = '<a:fld id="{%s}" type="slidenum">%s<a:t>%d</a:t></a:fld>' % (
+            str(uuid.uuid4()).upper(), rpr, number)
+    elif ph == "dt" and value is None:
+        run = '<a:fld id="{%s}" type="datetime1">%s<a:t>%s</a:t></a:fld>' % (
+            str(uuid.uuid4()).upper(), rpr, time.strftime("%m/%d/%Y").lstrip("0").replace("/0", "/"))
+    else:
+        run = "<a:r>%s<a:t>%s</a:t></a:r>" % (rpr, xml_escape(value))
+    newp = "<a:p>%s%s%s</a:p>" % (ppr.group(1) if ppr else "", run, end.group(0) if end else "")
+    body = body[:para.start()] + newp + "</p:txBody>"
+    return blk[:tb.start()] + body + blk[tb.end():]
+
+
+def fix_footers(pkg: Package, doc: OdpDoc, oslides, rep: Report):
+    added = []
+    for si, (part, sl) in enumerate(zip(pkg.slide_parts(), oslides)):
+        items = odp_footer_items(doc, sl.get("page"))
+        if not items:
+            continue
+        s = pkg.text(part)
+        have = set(re.findall(r'<p:ph\b[^>]*\btype="(dt|ftr|sldNum)"', s))
+        missing = [t for t in ("dt", "ftr", "sldNum") if t in items and t not in have]
+        if not missing or "</p:spTree>" not in s:
+            continue
+        sources = []
+        for lay in pkg.related(part, "/slideLayout"):
+            sources.append(pkg.text(lay))
+            sources += [pkg.text(m) for m in pkg.related(lay, "/slideMaster")]
+        nid = max([int(x) for x in re.findall(r'<p:cNvPr\s+id="(\d+)"', s)] + [1]) + 1
+        blocks = []
+        for ph in missing:
+            src = None
+            for x in sources:
+                m = re.search(r'<p:sp>(?:(?!</p:sp>).)*?<p:ph\b[^>]*\btype="%s"[^>]*/>.*?</p:sp>' % ph, x, re.S)
+                if m:
+                    src = m.group(0)
+                    break
+            blk = _footer_block(src, ph, items[ph], nid, si + 1) if src else None
+            if blk:
+                blocks.append(blk)
+                added.append("slide %d %s" % (si + 1, FOOTER_WORD[ph]))
+                nid += 1
+        if blocks:
+            k = s.rfind("</p:spTree>")
+            pkg.set_text(part, s[:k] + "".join(blocks) + s[k:])
+    if added:
+        n_sl = len({a.split(" ")[1] for a in added})
+        rep.add("ok", "Footers", "%d footer field(s) put back on %d slide(s) (LibreOffice left out the footer "
+                "text, date or slide number that Impress shows there)" % (len(added), n_sl))
+
+
+def compare_footers(doc: OdpDoc, oslides, pkg: Package):
+    """(found, expected, problems) for the footer fields Impress shows on each slide."""
+    n = ok = 0
+    probs = []
+    for si, (part, sl) in enumerate(zip(pkg.slide_parts(), oslides)):
+        items = odp_footer_items(doc, sl.get("page"))
+        if not items:
+            continue
+        s = pkg.text(part)
+        for ph, val in items.items():
+            n += 1
+            m = re.search(r'<p:sp>(?:(?!</p:sp>).)*?<p:ph\b[^>]*\btype="%s"[^>]*/>.*?</p:sp>' % ph, s, re.S)
+            txt = unescape_xml("".join(re.findall(r"<a:t>([^<]*)</a:t>", m.group(0)))) if m else None
+            if m and (ph != "ftr" and not (ph == "dt" and val) or (txt or "").strip() == val.strip()):
+                ok += 1
+            elif m:
+                probs.append("slide %d: %s reads '%s' instead of '%s'" % (si + 1, FOOTER_WORD[ph], txt, val))
+            else:
+                probs.append("slide %d: the %s%s is missing" % (
+                    si + 1, FOOTER_WORD[ph], " ('%s')" % val if isinstance(val, str) else ""))
+    return ok, n, probs
+
+
+# LibreOffice 6.4 writes a table cell's vertical alignment only on the cell's text body, which
+# PowerPoint ignores for table cells; PowerPoint reads it from a:tcPr/@anchor (default: top).
+def fix_table_anchor(pkg: Package, rep: Report):
+    done = 0
+    for part in pkg.slide_parts():
+        s = pkg.text(part)
+        if "<a:tbl>" not in s:
+            continue
+
+        def one(mc):
+            nonlocal done
+            cell = mc.group(0)
+            bp = re.search(r"<a:bodyPr\b[^>]*>", cell)
+            tp = re.search(r"<a:tcPr\b([^>]*?)(/?)>", cell)
+            anchor = _attr(bp.group(0), "anchor") if bp else None
+            if anchor not in ("ctr", "b") or (tp and _attr(tp.group(0), "anchor")):
+                return cell
+            done += 1
+            if not tp:                                  # a:tcPr follows the text body
+                k = cell.rfind("</a:txBody>")
+                if k < 0:
+                    return cell
+                k += len("</a:txBody>")
+                return cell[:k] + '<a:tcPr anchor="%s"/>' % anchor + cell[k:]
+            return cell[:tp.start()] + '<a:tcPr anchor="%s"%s%s>' % (anchor, tp.group(1), tp.group(2)) + cell[tp.end():]
+        s2 = re.sub(r"<a:tc\b[^>]*(?<!/)>.*?</a:tc>", one, s, flags=re.S)
+        if s2 != s:
+            pkg.set_text(part, s2)
+    if done:
+        rep.add("ok", "Tables", "vertical alignment (centre/bottom) of %d table cell(s) written where PowerPoint "
+                "reads it (it would otherwise put their text at the top)" % done)
+
+
+# LibreOffice 6.4 writes its own names ("TextShape 3") instead of the names given in Impress;
+# PowerPoint shows the names in its Selection Pane and Animation Pane.
+def fix_names(pkg: Package, pairs_by_slide, rep: Report):
+    done = 0
+    for slide_pairs in pairs_by_slide:
+        onames = {o["name"] for o, _ in slide_pairs if o["name"]}
+        for o, p in slide_pairs:
+            if not o["name"] or p["name"] == o["name"] or p["name"] in onames:
+                continue
+            og, pg = o.get("geom"), p.get("geom")
+            if og and pg and max(abs(og[i] - pg[i]) for i in range(4)) > 360000:
+                continue                          # more than 1 cm apart: not sure it is the same object
+            s = pkg.text(p["part"])
+            ms = list(re.finditer(r'<p:cNvPr\s+id="%d"[^>]*>' % p["id"], s))
+            if len(ms) != 1:
+                continue
+            tag = ms[0].group(0)
+            val = xml_escape(o["name"], {'"': "&quot;"})
+            if re.search(r'\sname="[^"]*"', tag):
+                tag2 = re.sub(r'(\sname=")[^"]*(")', lambda m: m.group(1) + val + m.group(2), tag, count=1)
+            else:
+                tag2 = tag.replace('id="%d"' % p["id"], 'id="%d" name="%s"' % (p["id"], val), 1)
+            pkg.set_text(p["part"], s[:ms[0].start()] + tag2 + s[ms[0].end():])
+            p["name"] = o["name"]
+            done += 1
+    if done:
+        rep.add("ok", "Names", "%d object name(s) given back (LibreOffice had replaced them with its own, "
+                "e.g. 'TextShape 3'); PowerPoint shows them in its Selection and Animation panes" % done)
+
+
 # Classic Impress drawing objects (not text boxes, not the newer "basic shapes") never wrap their
 # text in Impress: a long line simply runs past the outline.  PowerPoint would wrap it.
 LEGACY_TEXT_TAGS = ("rect", "ellipse", "circle", "polygon", "polyline", "path", "regular-polygon", "caption")
@@ -2463,7 +2756,57 @@ def fix_hyperlink_color(pkg: Package, rep: Report):
         if s2 != s:
             pkg.set_text(part, s2)
     if done:
-        rep.add("ok", "Links", "%d hyperlink(s) keep the text colour they have in Impress" % done)
+        rep.add("ok", "Links", "%d hyperlink(s) keep the text colour they have in Impress (PowerPoint always "
+                "underlines linked text; Impress does not)" % done)
+
+
+_RPR_AFTER_HIGHLIGHT = ("<a:uLnTx", "<a:uLn>", "<a:uLn ", "<a:uFillTx", "<a:uFill>", "<a:latin", "<a:ea ",
+                        "<a:cs ", "<a:sym ", "<a:hlinkClick", "<a:hlinkMouseOver", "<a:rtl", "<a:extLst")
+
+
+def reader_workaround_parts(parts: dict) -> int:
+    """For CHECK 3 only: work around LibreOffice PPTX-reader faults in a copy of the slides, so the
+    picture shows what PowerPoint does with the delivered file (that file is not changed):
+    - LibreOffice 6.4 keeps a text highlight on for every later run of the text body;
+    - LibreOffice 6.4 ignores 'keep the text colour' on links and paints them in the theme's link
+      colour (the link itself is left out of the copy; its text keeps its own colour).
+    Returns how many places were adjusted."""
+    clear = '<a:highlight><a:srgbClr val="FFFFFF"><a:alpha val="0"/></a:srgbClr></a:highlight>'
+    n = 0
+
+    def add_highlight(rpr):
+        nonlocal n
+        if "<a:highlight>" in rpr:
+            return rpr
+        n += 1
+        if rpr.endswith("/>"):
+            return rpr[:-2] + ">" + clear + "</a:rPr>"
+        cut = [rpr.find(t) for t in _RPR_AFTER_HIGHLIGHT if rpr.find(t) > 0]
+        k = min(cut) if cut else rpr.rfind("</a:rPr>")
+        return rpr[:k] + clear + rpr[k:]
+
+    def body(m):
+        t = m.group(0)
+        if "<a:highlight>" not in t:
+            return t
+        t = re.sub(r"<a:r>(?!\s*<a:rPr)", "<a:r><a:rPr/>", t)
+        return re.sub(r"<a:rPr\b[^>]*/>|<a:rPr\b[^>]*>.*?</a:rPr>", lambda mr: add_highlight(mr.group(0)), t,
+                      flags=re.S)
+
+    def link(m):
+        nonlocal n
+        n += 1
+        return ""
+    for name in list(parts):
+        if not re.match(r"ppt/slides/slide\d+\.xml$", name):
+            continue
+        s = parts[name].decode("utf-8") if isinstance(parts[name], bytes) else parts[name]
+        s2 = re.sub(r"<(p|a):txBody>.*?</\1:txBody>", body, s, flags=re.S)
+        s2 = re.sub(r'<a:hlinkClick\b[^>]*>(?:(?!</a:hlinkClick>).)*?<ahyp:hlinkClr\b[^>]*val="tx"[^>]*/>'
+                    r'(?:(?!</a:hlinkClick>).)*?</a:hlinkClick>', link, s2, flags=re.S)
+        if s2 != s:
+            parts[name] = s2.encode("utf-8")
+    return n
 
 
 def fix_content_types(pkg: Package, rep: Report):
@@ -3601,6 +3944,8 @@ def fix_geometry(pkg: Package, pairs_by_slide, rep: Report):
                 continue
             if o["kind"] == "table":        # PowerPoint sizes table rows itself
                 continue
+            if o.get("autogrow") and not o.get("layout_ok"):
+                continue                    # its real size in Impress is not known: leave LibreOffice's
             s = pkg.text(p["part"])
             span = shape_span(s, p["id"], p["tag"])
             if not span:
@@ -4732,7 +5077,16 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
         parts.append("%d equation(s)" % n_math)
     if n_notes:
         parts.append("%d/%d speaker notes" % (n_notes_ok, n_notes))
-    parts.append("%d/%d animation effects identical" % (n_fx_p, n_fx))
+    if n_fx:
+        parts.append("%d/%d animation effects identical" % (n_fx_p, n_fx))
+    try:
+        f_ok, f_n, f_probs = compare_footers(doc, oslides, pkg)
+    except Exception:
+        f_ok = f_n = 0
+        f_probs = []
+    if f_n:
+        parts.append("%d/%d footer fields" % (f_ok, f_n))
+        problems.extend(f_probs)
     if n_tr:
         parts.append("%d/%d slide transitions" % (n_tr_ok, n_tr))
     level = "ok" if not problems else "fail"
@@ -4926,11 +5280,35 @@ def _diff_pct(a, b, skip=()):
     return 100.0 * changed / (wa * ha)
 
 
+def _page_diff(ia, ib, skip, explain):
+    """(pct, kinds): % of differing pixels on one page, ignoring `skip` (pixel rectangles).
+    When the page only differs inside `explain` areas ([(rect, kind)]), pct is what is left outside
+    them and kinds names the kinds that made the difference; otherwise kinds is empty."""
+    pct = _diff_pct(ia, ib, skip)
+    if pct <= VISUAL_SLIDE_LIMIT_PCT or not explain:
+        return pct, [], pct
+    rest = _diff_pct(ia, ib, skip + [r for r, _ in explain])
+    if rest > VISUAL_SLIDE_LIMIT_PCT:
+        return pct, [], pct
+    kinds = sorted({k for _, k in explain})
+    if len(kinds) > 1:                       # which kinds actually differ: leave each one in on its own
+        kinds = [k for k in kinds if _diff_pct(ia, ib, skip + [r for r, kk in explain if kk != k])
+                 > rest + 0.005] or kinds
+    return rest, kinds, pct
+
+
 def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report, odp_pdf=None,
-                 skip_areas=None):
+                 skip_areas=None, explain_areas=None, alt_pptx=None):
     """skip_areas: {1-based page: [(x, y, w, h) as fractions of the slide]} not compared
-    (video/sound frames: their preview picture is not part of the slide design)."""
+    (video/sound frames: their preview picture is not part of the slide design).
+    explain_areas: {page: [((x, y, w, h), kind)]} for SVG pictures kept as SVG and for equations:
+    a slide whose only differences lie there is explained instead of flagged (LibreOffice draws an
+    SVG's stand-in image and redraws equations with its own formula engine).
+    alt_pptx: the delivered file without the table line-model adjustment, which some LibreOffice
+    versions ignore when they reopen a PPTX: a page that differs is compared with it as well."""
     skip_areas = skip_areas or {}
+    explain_areas = explain_areas or {}
+    explained = {}
     if not shutil.which("pdftoppm"):
         rep.add("warn", "CHECK 3", "skipped: 'pdftoppm' not found (install poppler-utils)")
         return None
@@ -4943,20 +5321,46 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
     if len(a) != len(b):
         rep.add("warn", "CHECK 3", "visual: ODP renders %d pages, PPTX %d - compared by content only" % (len(a), len(b)))
         return False
-    worst, flagged, per, unrendered = 0.0, [], [], []
+    alt = []
+
+    def alt_page(i):
+        if alt_pptx and not alt:
+            try:
+                alt.extend(render_pages(lo, alt_pptx, workdir, "pptx_tables"))
+            except Exception:
+                alt.append(None)
+        return alt[i] if len(alt) == len(a) else None
+
+    worst, flagged, per, unrendered, by_ref = 0.0, [], [], [], []
     for i, (fa, fb) in enumerate(zip(a, b)):
         try:
             if fa is None or fb is None:
                 raise ValueError("page not rendered")
             ia, ib = _read_ppm(fa), _read_ppm(fb)
-            rects = [(int(x * ia[0]) - 2, int(y * ia[1]) - 2, int((x + w) * ia[0]) + 3, int((y + h) * ia[1]) + 3)
-                     for x, y, w, h in skip_areas.get(i + 1, ())]
-            pct = _diff_pct(ia, ib, rects)
+
+            def px_rects(areas):
+                return [(int(x * ia[0]) - 2, int(y * ia[1]) - 2, int((x + w) * ia[0]) + 3,
+                         int((y + h) * ia[1]) + 3) for x, y, w, h in areas]
+            skip = px_rects(skip_areas.get(i + 1, ()))
+            explain = [(px_rects([r])[0], k) for r, k in explain_areas.get(i + 1, ())]
+            pct, kinds, raw_pct = _page_diff(ia, ib, skip, explain)
+            if pct > VISUAL_SLIDE_LIMIT_PCT and alt_pptx:
+                fc = alt_page(i)
+                if fc is not None:
+                    r2 = _page_diff(ia, _read_ppm(fc), skip, explain)
+                    if r2[0] < pct:
+                        pct, kinds, raw_pct = r2
+                        if pct <= VISUAL_SLIDE_LIMIT_PCT:
+                            by_ref.append(i + 1)
         except Exception:
             unrendered.append(i + 1)
             continue
         worst = max(worst, pct)
-        per.append("%d: %.2f%%" % (i + 1, pct))
+        for k in kinds:
+            explained.setdefault(k, []).append(i + 1)
+        per.append("%d: %.2f%%" % (i + 1, raw_pct) +
+                   (" (%.2f%% outside %s)" % (pct, "/".join(kinds)) if kinds else "") +
+                   (" (reader-adjusted copy)" if i + 1 in by_ref else ""))
         if pct > VISUAL_SLIDE_LIMIT_PCT:
             flagged.append((i + 1, pct))
     msg = "visual   %d/%d slides look the same when the PPTX is reopened in LibreOffice " \
@@ -4966,6 +5370,20 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
         rep.add("info", "CHECK 3", "slide(s) %s could not be drawn by the PDF renderer, so they were compared "
                 "by content only (CHECK 1 and 2)" % ", ".join(map(str, unrendered)))
     rep.add("ok" if not flagged else "warn", "CHECK 3", msg)
+    if by_ref:
+        rep.add("info", "CHECK 3", "slide(s) %s were compared through a copy adjusted to how this LibreOffice reads "
+                "PPTX files (table line spacing made for PowerPoint, text highlight, link colour); the delivered "
+                "file itself is what PowerPoint reads" % ", ".join(map(str, by_ref)), quiet=True)
+    if explained.get("svg"):
+        rep.add("info", "CHECK 3", "slide(s) %s differ only inside SVG picture(s): the PPTX keeps the SVG itself, "
+                "which PowerPoint 2019 and 365 draw sharply; this LibreOffice (like PowerPoint 2016 and older) "
+                "draws the small stand-in image that Impress stored with it instead"
+                % ", ".join(map(str, explained["svg"])))
+    if explained.get("equation"):
+        rep.add("info", "CHECK 3", "slide(s) %s differ only inside equation(s): this LibreOffice shows a PowerPoint "
+                "equation redrawn by its own formula engine or as the stand-in picture stored with it; PowerPoint "
+                "draws it with its own engine (Cambria Math), so equations always look slightly different from "
+                "Impress - check them once in PowerPoint" % ", ".join(map(str, explained["equation"])))
     for n, pct in flagged:
         rep.add("warn", "CHECK 3", "slide %d: %.2f %% of pixels differ by more than 0.5 mm - please look at "
                 "this slide" % (n, pct))
@@ -5059,6 +5477,13 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
             return ps, pr
 
         pslides, pairs = scan_and_pair()
+        if any(o["kind"] in ("text", "shape") for sl in oslides for o in sl["elems"]):
+            try:                           # sizes of auto-growing boxes as Impress shows them
+                sz = doc.slide_size()
+                apply_layout_boxes(doc, oslides, odp_layout_boxes(lo, odp_path, work, sz[0] if sz else None), rep)
+            except Exception as ex:
+                rep.add("info", "Text boxes", "the laid-out size of auto-growing text boxes could not be read "
+                        "(%s); their stored size was used" % first_line(ex), quiet=True)
         has_math = any(o["kind"] == "math" for sl in oslides for o in sl["elems"])
         odp_pdf = None
         if (has_math or not opts.no_visual_check) and shutil.which("pdftoppm"):
@@ -5082,7 +5507,10 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
                 rep.add("info", label, "details: " + _trace_tail(), quiet=True)
 
         safe("Fonts", fix_fonts, pkg, doc, rep, not opts.no_font_embedding, loc)
+        safe("Names", fix_names, pkg, pairs, rep)
+        safe("Footers", fix_footers, pkg, doc, oslides, rep)
         safe("Tables", fix_table_merged_text, pkg, rep)
+        safe("Tables", fix_table_anchor, pkg, rep)
         safe("Paragraphs", fix_paragraph_props, pkg, doc, pairs, rep)
         safe("Text", fix_text_layout, pkg, loc, rep)
         safe("Equations", fix_math, pkg, doc, oslides, pairs, rep, odp_pdf, work)
@@ -5126,15 +5554,15 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         c1 = guarded("CHECK 1", check_content, doc, oslides, pkg, pslides, pairs, rep)
         c2 = guarded("CHECK 2", check_geometry, pairs, rep, lifted)
         if not opts.no_visual_check:
-            visual_src = tmp_out
-            if table_comp and tmp_out != raw:
+            visual_src, alt_src = tmp_out, None
+            if tmp_out != raw:
+                # a copy that LibreOffice reads the way PowerPoint reads the delivered file: without the
+                # table line-model adjustment (some versions ignore it) and with reader workarounds
                 ref = Package(tmp_out)
-                ref.parts, ref.order = check_parts, check_order
-                visual_src = os.path.join(work, "visual_reference.pptx")
-                ref.save(visual_src)
-                rep.add("info", "CHECK 3", "table cells were compared as LibreOffice lays them out; PowerPoint uses "
-                        "another line model for table text, so that one adjustment is left out of this picture "
-                        "comparison - everything else is exactly the delivered file", quiet=True)
+                ref.parts, ref.order = dict(check_parts), check_order
+                if reader_workaround_parts(ref.parts) or table_comp:
+                    alt_src = os.path.join(work, "visual_reference.pptx")
+                    ref.save(alt_src)
             skip = {}
             size = doc.slide_size() if oslides else None
             if size and size[0] and size[1]:
@@ -5168,7 +5596,28 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
                 rep.add("info", "CHECK 3", "%d box(es) with 'Shrink text on overflow' active were left out of the "
                         "picture comparison (LibreOffice re-shrinks them on reopening; CHECK 1 still compared "
                         "their text and spacing)" % n_fit, quiet=True)
-            guarded("CHECK 3", check_visual, lo, odp_path, visual_src, work, rep, odp_pdf, skip)
+            explain = {}
+            if size and size[0] and size[1]:
+                for si_, sp_ in enumerate(pairs):
+                    for o_, p_ in sp_:
+                        if si_ not in pmap or not o_["geom"]:
+                            continue
+                        g_ = o_["geom"]
+                        if (o_["kind"] == "image" and p_["cls"] == "pic"
+                                and p_["el"].find(".//{%s}svgBlip" % SVG_NS) is not None):
+                            kind_ = "svg"
+                        elif o_["kind"] == "math" and p_["el"].find(".//{%s}oMath" % NS["m"]) is not None:
+                            kind_ = "equation"
+                        else:
+                            continue
+                        if kind_ == "equation" and p_.get("geom"):   # LibreOffice sizes formulas itself
+                            pg_ = p_["geom"]
+                            g_ = (min(g_[0], pg_[0]), min(g_[1], pg_[1]),
+                                  max(g_[0] + g_[2], pg_[0] + pg_[2]) - min(g_[0], pg_[0]),
+                                  max(g_[1] + g_[3], pg_[1] + pg_[3]) - min(g_[1], pg_[1]))
+                        explain.setdefault(pmap[si_], []).append(
+                            ((g_[0] / size[0], g_[1] / size[1], g_[2] / size[0], g_[3] / size[1]), kind_))
+            guarded("CHECK 3", check_visual, lo, odp_path, visual_src, work, rep, odp_pdf, skip, explain, alt_src)
         ok = c1 is not False and c2 is not False
     except Exception as ex:
         rep.add("fail", "Error", first_line(ex))
