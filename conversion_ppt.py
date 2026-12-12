@@ -1185,11 +1185,84 @@ class FontFile:
                 (True, True): "boldItalic"}[(self.bold, self.italic)]
 
 
+class _CubicToQuadPen:
+    """Cubic -> quadratic curves for fontTools versions without cu2qu (Ubuntu 20.04 ships 4.5):
+    every cubic is cut into n pieces, each replaced by the quadratic through the midpoint of its
+    control points; n is chosen so the error stays below max_err font units."""
+
+    def __init__(self, other, max_err=1.0):
+        self.o, self.max_err, self.cur = other, max_err, None
+
+    def moveTo(self, pt):
+        self.cur = pt
+        self.o.moveTo(pt)
+
+    def lineTo(self, pt):
+        self.cur = pt
+        self.o.lineTo(pt)
+
+    def qCurveTo(self, *pts):
+        self.cur = pts[-1]
+        self.o.qCurveTo(*pts)
+
+    def curveTo(self, *pts):
+        if len(pts) != 3:                       # several cubics in one call: split into single ones
+            on = pts[-1]
+            offs = pts[:-1]
+            if len(offs) % 2:
+                self.o.lineTo(on)
+                self.cur = on
+                return
+            for i in range(0, len(offs) - 2, 2):
+                mid = ((offs[i + 1][0] + offs[i + 2][0]) / 2.0, (offs[i + 1][1] + offs[i + 2][1]) / 2.0)
+                self.curveTo(offs[i], offs[i + 1], mid)
+            self.curveTo(offs[-2], offs[-1], on)
+            return
+        p0, (p1, p2, p3) = self.cur, pts
+        d = math.hypot(p3[0] - 3 * p2[0] + 3 * p1[0] - p0[0], p3[1] - 3 * p2[1] + 3 * p1[1] - p0[1])
+        n = max(1, min(64, int(math.ceil((d * math.sqrt(3) / 36.0 / self.max_err) ** (1 / 3.0)))))
+
+        def at(t):
+            mt = 1 - t
+            return tuple(mt ** 3 * a + 3 * mt * mt * t * b + 3 * mt * t * t * c + t ** 3 * e
+                         for a, b, c, e in zip(p0, p1, p2, p3))
+
+        def deriv(t):
+            mt = 1 - t
+            return tuple(3 * (mt * mt * (b - a) + 2 * mt * t * (c - b) + t * t * (e - c))
+                         for a, b, c, e in zip(p0, p1, p2, p3))
+        for i in range(n):
+            t0, t1 = i / float(n), (i + 1) / float(n)
+            a, b = at(t0), at(t1)
+            da, db = deriv(t0), deriv(t1)
+            h = (t1 - t0) / 3.0                  # control points of this cubic piece
+            c1 = (a[0] + da[0] * h, a[1] + da[1] * h)
+            c2 = (b[0] - db[0] * h, b[1] - db[1] * h)
+            qc = ((3 * (c1[0] + c2[0]) - a[0] - b[0]) / 4.0, (3 * (c1[1] + c2[1]) - a[1] - b[1]) / 4.0)
+            self.o.qCurveTo(qc, b)
+        self.cur = p3
+
+    def closePath(self):
+        self.o.closePath()
+
+    def endPath(self):
+        self.o.endPath()
+
+    def addComponent(self, name, tf):
+        self.o.addComponent(name, tf)
+
+
 def cff_to_truetype(data: bytes) -> bytes:
     """Convert a CFF-flavoured OpenType font to TrueType outlines (needs fonttools)."""
     from fontTools.ttLib import TTFont, newTable          # noqa
-    from fontTools.pens.cu2quPen import Cu2QuPen           # noqa
     from fontTools.pens.ttGlyphPen import TTGlyphPen       # noqa
+    try:
+        from fontTools.pens.cu2quPen import Cu2QuPen       # noqa
+    except ImportError:                                    # old fontTools: own converter, same direction
+        from fontTools.pens.reverseContourPen import ReverseContourPen  # noqa
+
+        def Cu2QuPen(pen, max_err=1.0, reverse_direction=True):
+            return _CubicToQuadPen(ReverseContourPen(pen) if reverse_direction else pen, max_err)
     font = TTFont(io.BytesIO(data))
     order = font.getGlyphOrder()
     gs = font.getGlyphSet()
@@ -3421,10 +3494,33 @@ def chart_with_sheet(xml: str):
     return new, build_xlsx(cells)
 
 
+CHART_TYPES = ("areaChart", "area3DChart", "lineChart", "line3DChart", "stockChart", "radarChart",
+               "scatterChart", "pieChart", "pie3DChart", "doughnutChart", "barChart", "bar3DChart",
+               "ofPieChart", "surfaceChart", "surface3DChart", "bubbleChart")
+
+
+def fix_empty_chart(xml: str):
+    """A chart without data (an empty chart object in Impress) is written with no chart type at all,
+    which the file format does not allow (PowerPoint offers to 'repair' the file). Give it an empty pie
+    chart: no series, no axes - it draws exactly what Impress draws, nothing."""
+    m = re.search(r"<c:plotArea>(.*?)</c:plotArea>", xml, re.S)
+    if not m or any("<c:%s>" % t in m.group(1) or "<c:%s " % t in m.group(1) for t in CHART_TYPES):
+        return None
+    body = m.group(1)
+    lay = re.match(r"\s*(<c:layout/>|<c:layout>.*?</c:layout>)", body, re.S)
+    pos = m.start(1) + (lay.end() if lay else 0)
+    return xml[:pos] + '<c:pieChart><c:varyColors val="0"/><c:firstSliceAng val="0"/></c:pieChart>' + xml[pos:]
+
+
 def fix_charts(pkg: Package, rep: Report):
-    done, skipped = 0, []
+    done, skipped, empty = 0, [], 0
     for part in list(pkg.order):
         if not re.match(r"ppt/charts/chart\d*\.xml$", part):
+            continue
+        fixed = fix_empty_chart(pkg.text(part))
+        if fixed is not None:
+            pkg.set_text(part, fixed)
+            empty += 1
             continue
         try:
             new, xlsx = chart_with_sheet(pkg.text(part))
@@ -3443,6 +3539,9 @@ def fix_charts(pkg: Package, rep: Report):
     if done:
         rep.add("ok", "Charts", "%d chart(s) now carry their data sheet, so 'Edit Data' works in "
                 "PowerPoint" % done)
+    if empty:
+        rep.add("ok", "Charts", "%d chart(s) without any data were given a valid empty chart type (otherwise "
+                "PowerPoint would report the file as damaged)" % empty)
     for s in skipped:
         rep.add("warn", "Charts", "%s - the chart is shown correctly but PowerPoint's 'Edit Data' "
                 "will not open its numbers" % s)
