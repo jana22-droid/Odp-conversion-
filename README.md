@@ -53,8 +53,10 @@ The .pptx is written in every case.
 * PowerPoint always underlines hyperlinks; Impress does not.
 * PowerPoint has no "automatic" text colour. Such text gets the colour Impress shows it in (for
   example white on a dark box or a dark slide background), so it stays readable in PowerPoint.
-* PowerPoint has nine arrowhead sizes, set in steps of the line width. The nearest one is used and
-  the report says how far off the largest one is.
+* PowerPoint has only nine arrowhead sizes, set in steps of the line width. Where none of them
+  matches Impress's arrowhead, the arrow (straight, curved, polyline, arc or connector) is drawn as
+  one shape exactly as Impress draws it: line and arrowhead together. It stays a shape you can move,
+  resize and recolour (fill and outline). Where one of the nine sizes matches, it is used.
 * Connectors keep their glue where PowerPoint has a matching connection point. A connector with a
   slanted or curved middle part (PowerPoint has no such connector) becomes a line along exactly the
   same route; it no longer follows its shapes when they are moved.
@@ -63,7 +65,9 @@ The .pptx is written in every case.
   little lower in PowerPoint. Please look at one slide with bullets in PowerPoint.
 * LibreOffice's "physics" animations (fall, shoot …) have no PowerPoint equivalent. The report
   names them so you can choose another effect.
-* Equations become PowerPoint equations. If you open the .pptx in Impress again, they show as
-  pictures.
+* Equations become PowerPoint equations (PowerPoint's math font, Cambria Math), at the size Impress
+  draws them and centred where Impress draws them. Cambria Math is shaped a little differently from
+  Impress's formula fonts, so a formula can be slightly wider or narrower. If you open the .pptx in
+  Impress again, equations show as pictures.
 
-Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.1.md`.
+Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.2.md`.

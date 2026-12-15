@@ -134,8 +134,16 @@ things around. Requirements, in priority order:
 * **Charts**: minimal xlsx built for 'Edit Data'; empty charts get a valid type; 26.x chart style
   parts rewritten to pass the schema (`fix_chart_styles`: `cs:schemeClr`→`a:schemeClr`, empty
   `cs:dataPointMarkerLayout`).
-* **Equations** (`fix_math`): OMML sizes from BaseFontHeight × scale; accents as combining marks
-  (`^`→U+0302 …); `mc:Fallback` PNG crop for LibreOffice.
+* **Equations** (`fix_math`): OMML in Cambria Math at the size Impress *draws* the formula's main text
+  (SVG export: the largest font size of its letters, digits and relation signs - big operators are
+  drawn larger, scripts smaller); BaseFontHeight × frame/ViewArea is only the fallback (the stored
+  view area is unreliable: 24.2 can write it in twips, and deck1's gave 48 pt where Impress draws
+  63.6 pt). Impress does not centre a formula in its frame (up to 1.7 mm off in deck1) → the ink box
+  is measured on the ODP's PDF (`ink_box`, plain background only) and asymmetric insets put the
+  centre of the box (anchor ctr, anchorCtr, algn ctr, wrap none) on the ink centre; xfrm unchanged.
+  Accents as combining marks (`^`→U+0302 …); `mc:Fallback` PNG crop for LibreOffice. 26.8 writes its
+  own EMF fallback *with the same shape id* → `_choice_span` finds the mc:Choice shape (before v2.2
+  the repair silently skipped every equation under 26.8).
 * **Media**: 7.3 drops videos → re-added (`p14:media`, poster frame).
 * **Shapes**: broken custGeom of round-rect/octagon/cross → presets; exact outlines from the ODF
   enhanced-geometry evaluator for stretched legacy shapes (`OUTLINE_SHAPES`). `fix_preset_outlines`
@@ -160,8 +168,19 @@ things around. Requirements, in priority order:
   PowerPoint does not reroute connectors on opening; LibreOffice does.
 * **Arrowheads** (`fix_arrowheads`): the export always writes `w/len="med"`. PowerPoint sizes heads
   as factor × max(line width, 2 pt), factors sm 2 / med 3 / lg 5 (open "arrow" +0.5); Impress scales
-  the marker outline to `draw:marker-end-width`. The nearest of the nine sizes is written; heads still
-  more than 0.1 mm off are marked for CHECK 3 (`pkg.arrow_marks`) and the largest deviation reported.
+  the marker outline to `draw:marker-end-width`. The nearest of the nine sizes is written. Where even
+  that is > 0.1 mm off, the shape is redrawn exactly as Impress draws it (SVG export: per
+  `_DRAWN_FAMILY` group one `fill="none"` stroke path, shortened under the heads, then one filled path
+  per head) as one custGeom: stroke path `fill="none"`, head paths `stroke="0"`, shape fill = the
+  line's solidFill, `a:ln` kept (width, dashes, alpha, join) minus head/tailEnd; same id/name; a
+  `p:cxnSp` becomes `p:sp` (unglued, `pkg.cxn_drawn`). Lines, connectors, curves/polylines
+  (draw:path/polyline/polygon form one family: a path without curves is drawn as a polyline) and
+  arcs. Matched to ODP elements by drawing order per family (counts must agree) and accepted only when
+  each marked end lies in a drawn head and each other end at the drawn line's end (0.05 mm), line and
+  heads one colour, nothing else drawn, groups untransformed, no text. CHECK 2 measures such a shape
+  by its old box (`pkg.exact_arrows`). 6.4 draws transparency through an SVG mask (ignored). Arcs:
+  every version writes marker-end as `tailEnd` (v2.1 swapped them - wrong). Heads left at a nearest
+  size and still > 0.1 mm off are marked for CHECK 3 (`pkg.arrow_marks`).
 * **Bullet symbols**: `fix_bullet_fonts`/`finish_bullet_fonts` put Impress's OpenSymbol characters
   back (font embedded) instead of LibreOffice's Wingdings/Symbol stand-ins. Vertical position: Impress
   centres a symbol bullet on its line (editeng `outliner.cxx`, `ImpCalcBulletArea`), LibreOffice's PPTX
@@ -201,7 +220,11 @@ things around. Requirements, in priority order:
   `make_powerpoint_check_deck.py` (red lines at Impress's baselines and under its bullets: open the
   converted `tests/decks/pptcheck_lo73.odp` in PowerPoint and take a screenshot),
   `make_colour_deck.py` (automatic text on a dark slide, a dark master, fills black→white as
-  rectangles and table cells).
+  rectangles and table cells), `make_arrow_deck.py` (reaction arrows, dashed, equilibrium, hairline,
+  red, transparent, curly/Bézier, polyline, arc, grouped), `make_equation_deck.py` (ten chemistry
+  formulas at the size Impress gives them, one enlarged, one on a coloured panel). Note: the formula
+  frames of `seminar61_lo64/lo73` are 367 cm wide (a headless-generation quirk of those two decks);
+  use `equations_lo*.odp` and `deck1.odp` for equations.
   Run the edge-case deck in place (`tests/my talks/edge cases deck.odp`; it links `../assets/grid.png`).
 * **Validation**: `tests/validate.sh OUT` = `package_check.py` (content types, relationships, ids,
   well-formed XML) + `ooxml_check/` (Open XML SDK 3.5.1, Office 365 rules; needs the .NET 8 SDK) +
@@ -233,9 +256,11 @@ Known items (report them honestly):
   PPTX *reader* draws the title of slide 1 0.15 mm lower and some lines of slide 2 up to 0.2 mm off
   (the same file read by 7.3 shows only the 1-pixel rounding).
 * Not exactly representable in PowerPoint (named in the report, left out of the overlay): bullet
-  symbols' up-and-down position (DrawingML has no vertical bullet offset), arrowheads between
-  PowerPoint's nine sizes, one line spacing per paragraph (the per-line fit keeps every baseline
-  nearest), slanted/curved connectors become unglued lines along the exact route.
+  symbols' up-and-down position (DrawingML has no vertical bullet offset; the user accepts
+  PowerPoint's rule), equations (Cambria Math differs in shape from Impress's formula fonts; size and
+  centre are Impress's), one line spacing per paragraph (the per-line fit keeps every baseline
+  nearest), slanted/curved connectors and exactly drawn arrows become unglued shapes. Arrowheads are
+  exact (drawn as Impress draws them) unless the drawing could not be matched (then nearest size).
 * PowerPoint cannot run here: "looks the same" is proven against LibreOffice's PPTX reader, which
   follows PowerPoint's line model. Hyperlinks are always underlined in PowerPoint. "Shrink text on
   overflow" is recomputed by each program. Equations reopen in Impress as pictures. SVG: PowerPoint
@@ -249,8 +274,9 @@ Known items (report them honestly):
    imitate that deck.)
 2. Ask for PowerPoint screenshots from Windows: the converted `tests/decks/pptcheck_lo73.odp`
    (red lines at Impress's baselines and under its bullets - settles the bullet position and the
-   line model in real PowerPoint), `colours_lo73.odp` (automatic colours), and a few slides of the
-   user's own deck (tables, equations, links).
+   line model in real PowerPoint), `colours_lo73.odp` (automatic colours), `equations_lo73.odp`
+   next to Impress's slide (settles where PowerPoint's Cambria Math lands vertically inside the
+   centred box), `arrows_lo73.odp`, and a few slides of the user's own deck.
 3. CHECK 1: list indents for levels > 0; tile fills with absolute tile size or offsets are left as
    LibreOffice writes them (not compared).
 4. Optional: approximate LibreOffice physics effects with motion paths.
