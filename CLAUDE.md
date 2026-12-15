@@ -122,7 +122,9 @@ things around. Requirements, in priority order:
   PowerPoint would use tx1 black → the drawn colour is written on runs without a fill (shapes, tables
   and placeholders; for placeholders always when the layout/master sets colours of its own).
   24.2 writes white for automatic text in dark table cells (also its dark table designs) where its
-  Impress draws black → a plain srgbClr in a table cell that Impress does not draw is replaced.
+  Impress draws black → a plain srgbClr in a table cell that Impress does not draw is replaced -
+  not for a deck saved by a newer LibreOffice (`newer_deck`): there the export's colour is what the
+  author saw (26.8 paints it white itself).
 * **Colours** (`fix_theme_colors`): 7.6+ keeps a theme link next to each colour; when stale the
   export writes the theme colour → plain colour restored on shapes, lines, picture borders and
   table cells (`odp_cell_fills`).
@@ -222,12 +224,14 @@ Known items (report them honestly):
   advice to pick another effect.
 * A deck saved by a *newer* LibreOffice and converted with an *older* one: the older Impress may
   show theme-based table colours differently from how the author saw them (LibreOffice's own
-  cross-version difference; seen with 26.8 decks in 24.2). Same-version conversion is clean. The
-  report says so (`newer_deck_note`: meta:generator of the ODP vs `soffice --version`, info line only).
+  cross-version difference; seen with 26.8 decks in 24.2: "automatic" text in dark table cells is
+  white in 26.8, black in 24.2 - the PPTX keeps the author's white, so CHECK 3 names 16 slides of
+  seminar61_lo268 in 24.2). Same-version conversion is clean. The report says so
+  (`newer_deck_note`: meta:generator of the ODP vs `soffice --version`, info line only).
 * `pptcheck_lo73`: slide 2 has marker lines exactly on text baselines, so a pixel-rounding
   difference shows up in the overlay (the text baselines themselves are within 0.05 mm); the 6.4
-  PPTX *reader* draws the title of slide 1 0.15 mm lower (the same file is in place in the 7.3 and
-  24.2 readers).
+  PPTX *reader* draws the title of slide 1 0.15 mm lower and some lines of slide 2 up to 0.2 mm off
+  (the same file read by 7.3 shows only the 1-pixel rounding).
 * Not exactly representable in PowerPoint (named in the report, left out of the overlay): bullet
   symbols' up-and-down position (DrawingML has no vertical bullet offset), arrowheads between
   PowerPoint's nine sizes, one line spacing per paragraph (the per-line fit keeps every baseline

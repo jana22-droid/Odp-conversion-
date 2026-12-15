@@ -282,8 +282,9 @@ def newer_deck_note(odp_path: str, lo_version: str) -> str:
         return ""
     return ("this file was last saved by LibreOffice %d.%d, which is newer than the LibreOffice %d.%d "
             "used for the conversion. The older version may show a few things differently from how they "
-            "looked when the file was saved (for example table colours taken from the theme), and the PPTX "
-            "follows what the older version shows. For the most faithful result, convert on the computer "
+            "looked when the file was saved (for example table colours taken from the theme, or 'automatic' "
+            "text colour in table cells), and the visual check compares with what the older version shows, so "
+            "it may name slides for that reason. For the most faithful result, convert on the computer "
             "where the file was made, or install LibreOffice %d.%d or newer here." % (saved + conv + saved))
 
 
@@ -3692,7 +3693,7 @@ def _inherited_text_rgb(pkg: Package, part: str):
     return cols.get("tx1")
 
 
-def fix_auto_text_color(pkg: Package, para_colors, rep: Report):
+def fix_auto_text_color(pkg: Package, para_colors, rep: Report, newer_deck=False):
     """Text whose colour is 'automatic' in Impress is painted white on a dark fill and black otherwise.
     LibreOffice 7.3 and older write no colour for it; PowerPoint then uses its default text colour
     (black), so white text on a dark box would turn dark.  Every run without a colour of its own, in
@@ -3702,7 +3703,9 @@ def fix_auto_text_color(pkg: Package, para_colors, rep: Report):
     titles and body text black: placeholders are treated the same way, and where the master or layout
     sets text colours of its own, Impress's colour is always written out.  LibreOffice 24.2 writes white
     for automatic text in dark table cells (also in its dark table designs) although Impress draws it
-    black: a plain colour in a table cell that Impress does not show is replaced by Impress's colour.
+    black: a plain colour in a table cell that Impress does not show is replaced by Impress's colour -
+    not in a file saved by a newer LibreOffice (26.8 paints such text white itself, so there the export's
+    colour is what the author saw).
     A paragraph is found by its text; a text drawn more than once on a slide in different colours is
     matched by its order on the slide, and left alone if the two do not count the same."""
     done = fixed = 0
@@ -3765,7 +3768,7 @@ def fix_auto_text_color(pkg: Package, para_colors, rep: Report):
                 if _rpr_has_fill(rm.group(0)):
                     rpr = rm.group(0)
                     pf = plain_fill.findall(rpr)
-                    if not in_table or len(pf) != 1 or "<a:ln" in rpr or "Shdw" in rpr or \
+                    if newer_deck or not in_table or len(pf) != 1 or "<a:ln" in rpr or "Shdw" in rpr or \
                             len(_RPR_FILLS.findall(rpr)) != 1:
                         continue
                     if max(abs(a - b) for a, b in zip(rgb, _hex_rgb(pf[0]))) <= 2:
@@ -8767,9 +8770,11 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         raw = lo.convert(odp_path, "pptx:Impress MS PowerPoint 2007 XML", os.path.join(work, "lo"))
         publish(raw)                      # safety net: a PPTX exists even if anything below fails
         rep.add("ok", "Export", "LibreOffice export done (%s)" % (lo.version or "LibreOffice"))
+        newer_deck = False
         try:
             note = newer_deck_note(odp_path, lo.version)
             if note:
+                newer_deck = True
                 rep.add("info", "Version", note)
         except Exception:
             pass
@@ -8859,7 +8864,7 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         safe("Text boxes", fix_autogrow, pkg, doc, pairs, rep)
         safe("Text wrap", fix_text_wrap, pkg, pairs, rep)
         safe("Links", fix_hyperlink_color, pkg, rep, doc, pairs)
-        safe("Text", fix_auto_text_color, pkg, para_colors, rep)
+        safe("Text", fix_auto_text_color, pkg, para_colors, rep, newer_deck)
         safe("Autofit", note_autofit, pkg, rep)
         safe("Charts", fix_charts, pkg, rep)
         safe("Charts", fix_chart_styles, pkg, rep)
