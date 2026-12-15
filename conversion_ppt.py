@@ -80,7 +80,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "2.1"
+__version__ = "2.2"
 
 # --------------------------------------------------------------------------- #
 #  Constants
@@ -2408,8 +2408,11 @@ def ink_box(pdf: str, page: int, rect, workdir: str, dpi=200):
     border = [bytes(rows[0][i:i + 3]) for i in range(0, pw * 3, 3)] + \
              [bytes(rows[-1][i:i + 3]) for i in range(0, pw * 3, 3)] + \
              [bytes(rw[0:3]) for rw in rows] + [bytes(rw[-3:]) for rw in rows]
-    bg = max(set(border), key=border.count)
-    near = sum(1 for c in border if max(abs(a - b) for a, b in zip(c, bg)) <= 12)
+    counts = {}
+    for c in border:
+        counts[c] = counts.get(c, 0) + 1
+    bg = max(counts, key=counts.get)                 # the most frequent colour round the edge
+    near = sum(n for c, n in counts.items() if max(abs(a - b) for a, b in zip(c, bg)) <= 12)
     if near < 0.97 * len(border):
         return None                                  # a picture or another object behind it
     plain = bg * pw

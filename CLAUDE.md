@@ -234,9 +234,11 @@ things around. Requirements, in priority order:
 * Python 3.8 must keep working (`py64 -m py_compile conversion_ppt.py`); also test with numpy and
   fontTools absent (pure-Python diff path, no CFF conversion).
 
-## 4. Current status (v2.1)
+## 4. Current status (v2.2)
 
-Regression: 32 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.1.md`.
+Regression: 36 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.2.md`
+(v2.2: exact arrowheads, equations at Impress's drawn size and ink centre, equations repaired under
+26.8, arc arrowheads; v2.1 results in `docs/results_v2.1.md`).
 All outputs pass the package rules, the Open XML SDK (0 errors) and the XSD schemas.
 Error paths tested: missing / empty / corrupt / password-protected file, wrong extension, unicode
 and spaces in names, read-only output folder, existing protected output, no LibreOffice, no
@@ -268,7 +270,7 @@ Known items (report them honestly):
 
 ## 5. TODO (in order)
 
-1. Ask the user to run v2.1 on the real "STUDENT SEMINAR.odp" and paste the report; fix what it shows.
+1. Ask the user to run v2.2 on the real "STUDENT SEMINAR.odp" and paste the report; fix what it shows.
    (`docs/user_report_STUDENT_SEMINAR_LO7.3.txt` is from an older build: a crash "list index out of
    range" and merged-cell text on slide 50 - both fixed by v1.9; `tests/decks/seminar61_lo*.odp`
    imitate that deck.)
