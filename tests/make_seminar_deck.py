@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Seminar-like deck: bullets at 3 levels, numbered list, big table with merges, GIF, JPEG.
 Usage: make_seminar_deck.py OUT.odp"""
-import os, sys, time, subprocess, tempfile, uno, zipfile, re, shutil
+import os, sys, time, subprocess, tempfile, uno, zipfile, shutil
 from com.sun.star.beans import PropertyValue
 from com.sun.star.awt import Point, Size
 

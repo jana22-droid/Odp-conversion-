@@ -1,4 +1,4 @@
-import os, sys, time, subprocess, tempfile, uno
+import os, time, subprocess, tempfile, uno
 from com.sun.star.beans import PropertyValue
 from com.sun.star.awt import Point, Size
 def pv(n,v):

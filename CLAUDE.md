@@ -6,7 +6,7 @@
 You are continuing an existing, working project. **Do not start from scratch.**
 **All building and testing happens in your own environment** — the user only runs the install
 commands you give them and the finished script on their Ubuntu machine. Read this file, then
-`conversion_ppt.py` (≈6,500 lines, single file, Python 3.8+ standard library only; `fontTools`,
+`conversion_ppt.py` (≈8,700 lines, single file, Python 3.8+ standard library only; `fontTools`,
 `numpy` and `ffmpeg` are optional speed/quality extras).
 
 ## 1. What the user needs (their words, condensed)
@@ -40,21 +40,32 @@ things around. Requirements, in priority order:
    Empty and password-protected files are refused with a plain message before that.
 2. Scan both sides: `OdpDoc`/`scan_odp`, `scan_pptx`, pairing with `pair_elements` (difflib on
    element classes; footer/date/slide-number placeholders only pair with each other; leftovers by
-   name). `odp_layout_boxes` reads LibreOffice's SVG export for the laid-out size of auto-growing
-   text boxes (Impress recalculates them on load; the stored size can be stale) and for which custom
-   shapes Impress actually draws.
+   name). `odp_layout_boxes` reads LibreOffice's SVG export of
+   the ODP — Impress's own drawing of every slide — for: the laid-out size of auto-growing text boxes
+   (Impress recalculates them on load; the stored size can be stale), which custom shapes Impress
+   actually draws, the route of every connector (`ConnectorShape` path), the ink box of every bullet
+   symbol (`BulletChar`), and where Impress breaks each paragraph into lines (`_svg_text_lines`:
+   non-space characters per line, keyed by the paragraph's text).
 3. Repairs, each wrapped in `safe(name, fn, …)` = snapshot → run → roll back on exception + warning.
-   Order: Fonts → Names → Footers → Tables(merged text) → Tables(cell anchor) → Paragraphs → Text →
-   Equations → Text boxes → Text wrap → Links → Autofit → Charts → Charts(styles) → Pictures →
-   Pictures(tile fills) → Colours → Shapes(geometry) → Shapes(undrawn) → Images(linked) → Media →
-   Animations → Tables(grid) → Geometry → (snapshot for the visual check) → Tables(line model) →
-   Package(content types).
+   Order: Bullets(OpenSymbol) → Fonts → Bullets(finish) → Names → Slide size → Footers →
+   Footers(props) → Tables(merged text) → Tables(cell anchor) → Tables(cell padding) → Paragraphs →
+   Text(letter spacing) → Text(line model) → Equations → Text boxes → Text wrap → Links →
+   Text(auto colour) → Autofit → Charts → Charts(styles) → Pictures → Pictures(tile fills) → Colours →
+   Shapes(mirrored) → Shapes(geometry) → Shapes(undrawn) → Shapes(preset outlines) →
+   Shapes(text area) → Images(linked) → Media → Animations → Tables(grid) → Geometry → Connector →
+   Arrows → (snapshot for the visual check) → Tables(line model) → Package(content types).
 4. Integrity test (package reopens), publish final file (fallback to raw export if broken).
 5. Checks (each `guarded`): **CHECK 1** content (text, paragraph spacing/indents, bullets and
    numbering per paragraph, pictures byte-identical, GIF frames, tables/cells, charts, equations,
    notes, every animation effect, transitions, footer fields, hyperlink targets), **CHECK 2**
-   geometry (0.1 mm), **CHECK 3** visual (LibreOffice renders ODP and PPTX → pdftoppm 50 DPI →
-   1-pixel-shift-tolerant diff, warn above 0.3 % of pixels per slide).
+   geometry (0.1 mm), **CHECK 3** visual: (a) LibreOffice renders ODP and PPTX → pdftoppm 50 DPI →
+   1-pixel-shift-tolerant diff, warn above 0.3 % of pixels per slide; (b) the **overlay** ("can the
+   two slides be laid on top of each other", needs numpy): 150 DPI, every pixel must have a match of
+   nearly the same brightness within one pixel (0.17 mm) in the other picture; 24-px tiles with ≥ 6
+   unmatched pixels are reported per slide with the object there and the shift that lines the tile
+   up (`_moved_tiles`, `_page_objects`). Areas PowerPoint draws its own way are left out of (b) and
+   named in the report ("explain areas": SVG pictures, equations, arrowheads that cannot be sized
+   exactly, the up-and-down position of bullet symbols).
 6. Report `<name>_conversion_report.txt` next to the output + console summary + exit code.
 
 ### Repairs and the measured models behind them (keep these — they were measured, not guessed)
@@ -63,8 +74,18 @@ things around. Requirements, in priority order:
 * **Line model** (`_layout_paragraphs`, `_line_metrics`, `_line_split`): Impress line height =
   font ascent+descent; PowerPoint/LibreOffice-PPTX use 1.2 × size with ascent = 1.0 × size.
   Proportional spacing P: P<1 → ascent' = min(asc, 0.8·P·H), height = P·H; P>1 → ascent' =
-  asc + (P−1)·H. Fixed F → ascent' = F − desc. `spcPct` read as integer percent. Super/subscript:
-  escaped run counts at full size and again at 58 % shifted by esc·size.
+  asc + (P−1)·H. Fixed F → ascent' = F − desc. `spcPct` read as integer percent. Super/subscript: escaped run counts at full size and again at 58 % shifted by esc·size.
+  Spacing is written as a whole percent. Impress rounds font ascent/descent on a 600-dpi reference
+  device (`_impress_font_metrics`, `IMPRESS_REF_DPI`).
+* **Lines that differ inside one paragraph** (`_lines_of`, `_fit_line_spacing`): PowerPoint has one
+  spacing per paragraph, but a wrapped paragraph whose subscript sits on line 1 only has a taller
+  line 1 in Impress. With the line breaks from the SVG export the spacing is the whole percent that
+  keeps *every* baseline nearest to Impress's (baseline-to-baseline pitch, not line height — e.g.
+  99 % instead of 96 %); what is left at the last line is taken up by the next paragraph gap
+  (`drift`). Paragraphs without SVG line data keep the single-composition model.
+* **Letter spacing** (`fix_letter_spacing`): LibreOffice ≤ 24.x writes "no spacing" as `spc="-1"`
+  (integer division) and PowerPoint adds it after every letter → written as Impress has it.
+* **Slide size** (`fix_slide_size`): the export rounds 28 cm to 28.0017 cm → exact size from the ODP.
 * **Paragraph gaps**: Impress max(after, before), PowerPoint adds; first space-before ignored;
   ascent/descent split absorbed; deliberate changes recorded in `pkg.gap_corr` for CHECK 1.
 * **First-line offset** via insets; borderless top-anchored boxes start higher (`pkg.lifted`,
@@ -72,10 +93,17 @@ things around. Requirements, in priority order:
 * **Table cells**: compensation via `marT/marB` + lnSpc; LibreOffice ignores it on reopen, so CHECK 3
   renders a reference copy taken before that step. Merged cells: covered text moved to the anchor.
   6.4 writes the cell anchor only on bodyPr → copied to `a:tcPr anchor` (`fix_table_anchor`).
+  Cell padding (`fix_cell_padding`, `odp_cell_padding`): LibreOffice writes marL/marR but never
+  marT/marB, so PowerPoint uses 0.127 cm where Impress has 0.125 cm (cells without a table design
+  follow the graphic style "standard" - *not* the table frame's own style) or a design's cell style
+  (24.2+ designs 0.1 cm, 7.3 designs 0.13 cm; a padding set by hand is in the cell's automatic style).
+  In rows only as tall as their text the difference made rows grow and the table drift (0.3 mm on
+  seminar61 slide 28) → the ODP's values are written into every cell before the line model.
 * **Names** (`fix_names`): 6.4 drops object names → restored (PowerPoint's selection/animation pane).
 * **Footers** (`fix_footers`): 6.4 drops slide footer/date/number placeholders → re-added from the
   layout/master. All versions write them last (on top); Impress draws master objects *behind* the
-  slide → moved to the front of `spTree` (`_footers_to_back`).
+  slide → moved to the front of `spTree` (`_footers_to_back`). `fix_footer_props` writes their inherited
+  size/font/margins onto the slide so the line model can place their text.
 * **Auto-growing text boxes** (`apply_layout_boxes`): true laid-out size from the SVG export;
   `fix_geometry` leaves boxes alone whose laid-out size is unknown.
 * **Undrawn shapes** (`fix_undrawn_shapes`): type-only custom shapes Impress draws nothing for
@@ -85,6 +113,16 @@ things around. Requirements, in priority order:
   unless the linked words or their paragraph carry a colour of their own — colours from shape or
   placeholder *styles* do not count (measured identical on 6.4/7.3/24.2/26.8). Run colour set
   accordingly + `ahyp:hlinkClr val="tx"`. PowerPoint always underlines links (reported).
+* **Automatic text colour** (`fix_auto_text_color`, colours from the SVG export: `_svg_text_colors`,
+  keyed by paragraph text, k-th occurrence when a text appears several times): Impress paints
+  "automatic" text white on dark fills/backgrounds (7.3/6.4 shapes: fill luminance ≲ 60, e.g. #000000,
+  #1F3864, #C00000 white, #404040 and #4472C4 black; 24.2 shapes white unless ~#729FCF or lighter;
+  table cells black in 7.3/24.2 even on black, white on dark cells in 26.8; title/body/text boxes on a
+  dark slide or master background white). 7.3/6.4 write no colour and no master `p:txStyles`, so
+  PowerPoint would use tx1 black → the drawn colour is written on runs without a fill (shapes, tables
+  and placeholders; for placeholders always when the layout/master sets colours of its own).
+  24.2 writes white for automatic text in dark table cells (also its dark table designs) where its
+  Impress draws black → a plain srgbClr in a table cell that Impress does not draw is replaced.
 * **Colours** (`fix_theme_colors`): 7.6+ keeps a theme link next to each colour; when stale the
   export writes the theme colour → plain colour restored on shapes, lines, picture borders and
   table cells (`odp_cell_fills`).
@@ -98,15 +136,47 @@ things around. Requirements, in priority order:
   (`^`→U+0302 …); `mc:Fallback` PNG crop for LibreOffice.
 * **Media**: 7.3 drops videos → re-added (`p14:media`, poster frame).
 * **Shapes**: broken custGeom of round-rect/octagon/cross → presets; exact outlines from the ODF
-  enhanced-geometry evaluator for stretched legacy shapes (`OUTLINE_SHAPES`).
+  enhanced-geometry evaluator for stretched legacy shapes (`OUTLINE_SHAPES`). `fix_preset_outlines`
+  evaluates every preset with LibreOffice's own presets file (`lo_presets`, DrawingML formulas) and
+  writes Impress's outline where the two differ by > 0.05 mm; `fix_shape_text_area` gives custom
+  shapes Impress's text area (outlines) or puts the difference into the text margins (presets);
+  mirrored shapes are handled only when `_flips_agree`. `fix_mirrored_shapes` (runs first): 6.4
+  writes some mirrored shapes (arrows, triangles, chevrons …) as an already-mirrored custGeom without
+  flipH/flipV - text area = whole box (readers then shrink the shape to its text, PowerPoint would on
+  editing) and up-down mirrored text stays upright. The path is mirrored back and the flip added,
+  only where the drawing is proven to be Impress's outline mirrored (`_custgeom_polys` vs
+  `odp_outline_polys`, 0.05 mm); a lost mirror (unmirrored drawing) just gets the flip.
+* **Connectors** (`fix_connectors`): the route Impress draws comes from the SVG export (the ODP's
+  svg:d can be stale). 24.2/26.8 write straight-down standard/curved connectors back to front
+  (`_reverse_connector`). LibreOffice names other glue points than Impress (24.2/26.8 swap 1↔3, which
+  is wrong for ellipses) → `stCxn/endCxn idx` set to the site at Impress's end point
+  (`_connection_sites`: `CXN_RECT4`, `CXN_ELLIPSE8`, presets-file glue points, custGeom `cxnLst`; a
+  custGeom target gets a new site; a preset without one → end kept in place, unglued). Orthogonal
+  routes → `bentConnector2..5` with fitted adj values (`_bent_connector`). Slanted/curved routes have no
+  PowerPoint connector and LibreOffice redraws a `p:cxnSp` from the box corners → a plain `p:sp` line
+  along the exact route, unglued (`pkg.cxn_drawn` lets the final pairing treat it as the connector).
+  PowerPoint does not reroute connectors on opening; LibreOffice does.
+* **Arrowheads** (`fix_arrowheads`): the export always writes `w/len="med"`. PowerPoint sizes heads
+  as factor × max(line width, 2 pt), factors sm 2 / med 3 / lg 5 (open "arrow" +0.5); Impress scales
+  the marker outline to `draw:marker-end-width`. The nearest of the nine sizes is written; heads still
+  more than 0.1 mm off are marked for CHECK 3 (`pkg.arrow_marks`) and the largest deviation reported.
+* **Bullet symbols**: `fix_bullet_fonts`/`finish_bullet_fonts` put Impress's OpenSymbol characters
+  back (font embedded) instead of LibreOffice's Wingdings/Symbol stand-ins. Vertical position: Impress
+  centres a symbol bullet on its line (editeng `outliner.cxx`, `ImpCalcBulletArea`), LibreOffice's PPTX
+  reader centres it on PowerPoint's 1.2 × line, PowerPoint itself is reported (forums) to set it on the
+  baseline. DrawingML has no vertical bullet offset → CHECK 3 leaves out only the up-and-down play
+  around each bullet's ink box (a bullet out of place sideways is still caught) and the report asks
+  for one look in PowerPoint.
 * **Animations** (`fix_animations`): effect-by-effect comparison of ODP `anim:*` and PPTX `p:timing`
   (class, preset, target, paragraph builds, trigger, delay, duration, repeat, rewind, sound);
   LibreOffice drops accel/decel (all), repeatCount (6.4), sounds and physics nodes (26.8) — restored
   where PowerPoint has an equivalent. LibreOffice "physics" effects have none: reported plainly.
-* **CHECK 3 helpers**: explain areas (slides that differ only inside SVG pictures or equations →
-  info line, not a warning); a reader-adjusted copy works around LibreOffice-reader faults that
-  PowerPoint does not have (6.4 highlight leak, link colour/underline) — the delivered file is
-  never changed for this.
+* **CHECK 3 helpers**: explain areas (slides that differ only inside SVG pictures, equations,
+  arrowheads or bullet positions → info line, not a warning); a reader-adjusted copy works around
+  LibreOffice-reader faults that PowerPoint does not have (6.4 highlight leak, link colour/underline,
+  a straight line of zero height drawn slightly slanted; 26.8 turns a flipV shape half a turn about
+  its corner instead of its centre → the copy writes rot+180° plus flipH, the same shape, which all four
+  readers draw in place) — the delivered file is never changed for this.
 
 ## 3. Test setup
 
@@ -123,7 +193,13 @@ things around. Requirements, in priority order:
   (every effect family, triggers, timing, text builds, transitions), `make_picture_deck.py` (TIFF,
   EMF, WMF, cropped SVG/PNG, grouped pictures, stretched/tiled picture fills), `make_test_deck*.py`,
   `make_paragraph_deck.py`, `make_seminar_deck.py`, `make_rich_deck.py`, `make_rich2_deck.py`,
-  `make_inset_deck.py`, `make_shapes_deck.py` (60 shapes), `make_spacing_deck.py`/`measure_pitch.py`.
+  `make_inset_deck.py`, `make_shapes_deck.py` (60 shapes), `make_spacing_deck.py`/`measure_pitch.py`,
+  `make_mirror_deck.py` (mirrored custom shapes with text), `make_connector_deck.py` (glued standard/
+  straight/curved/"lines" connectors between eight shape kinds; arrowheads of many sizes),
+  `make_powerpoint_check_deck.py` (red lines at Impress's baselines and under its bullets: open the
+  converted `tests/decks/pptcheck_lo73.odp` in PowerPoint and take a screenshot),
+  `make_colour_deck.py` (automatic text on a dark slide, a dark master, fills black→white as
+  rectangles and table cells).
   Run the edge-case deck in place (`tests/my talks/edge cases deck.odp`; it links `../assets/grid.png`).
 * **Validation**: `tests/validate.sh OUT` = `package_check.py` (content types, relationships, ids,
   well-formed XML) + `ooxml_check/` (Open XML SDK 3.5.1, Office 365 rules; needs the .NET 8 SDK) +
@@ -133,9 +209,9 @@ things around. Requirements, in priority order:
 * Python 3.8 must keep working (`py64 -m py_compile conversion_ppt.py`); also test with numpy and
   fontTools absent (pure-Python diff path, no CFF conversion).
 
-## 4. Current status (v2.0)
+## 4. Current status (v2.1)
 
-Regression: 27 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.0.md`.
+Regression: 32 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.1.md`.
 All outputs pass the package rules, the Open XML SDK (0 errors) and the XSD schemas.
 Error paths tested: missing / empty / corrupt / password-protected file, wrong extension, unicode
 and spaces in names, read-only output folder, existing protected output, no LibreOffice, no
@@ -148,6 +224,14 @@ Known items (report them honestly):
   show theme-based table colours differently from how the author saw them (LibreOffice's own
   cross-version difference; seen with 26.8 decks in 24.2). Same-version conversion is clean. The
   report says so (`newer_deck_note`: meta:generator of the ODP vs `soffice --version`, info line only).
+* `pptcheck_lo73`: slide 2 has marker lines exactly on text baselines, so a pixel-rounding
+  difference shows up in the overlay (the text baselines themselves are within 0.05 mm); the 6.4
+  PPTX *reader* draws the title of slide 1 0.15 mm lower (the same file is in place in the 7.3 and
+  24.2 readers).
+* Not exactly representable in PowerPoint (named in the report, left out of the overlay): bullet
+  symbols' up-and-down position (DrawingML has no vertical bullet offset), arrowheads between
+  PowerPoint's nine sizes, one line spacing per paragraph (the per-line fit keeps every baseline
+  nearest), slanted/curved connectors become unglued lines along the exact route.
 * PowerPoint cannot run here: "looks the same" is proven against LibreOffice's PPTX reader, which
   follows PowerPoint's line model. Hyperlinks are always underlined in PowerPoint. "Shrink text on
   overflow" is recomputed by each program. Equations reopen in Impress as pictures. SVG: PowerPoint
@@ -155,11 +239,14 @@ Known items (report them honestly):
 
 ## 5. TODO (in order)
 
-1. Ask the user to run v2.0 on the real "STUDENT SEMINAR.odp" and paste the report; fix what it shows.
+1. Ask the user to run v2.1 on the real "STUDENT SEMINAR.odp" and paste the report; fix what it shows.
    (`docs/user_report_STUDENT_SEMINAR_LO7.3.txt` is from an older build: a crash "list index out of
    range" and merged-cell text on slide 50 - both fixed by v1.9; `tests/decks/seminar61_lo*.odp`
    imitate that deck.)
-2. Ask for a PowerPoint screenshot of a few slides (tables, equations, bullets, links) from Windows.
+2. Ask for PowerPoint screenshots from Windows: the converted `tests/decks/pptcheck_lo73.odp`
+   (red lines at Impress's baselines and under its bullets - settles the bullet position and the
+   line model in real PowerPoint), `colours_lo73.odp` (automatic colours), and a few slides of the
+   user's own deck (tables, equations, links).
 3. CHECK 1: list indents for levels > 0; tile fills with absolute tile size or offsets are left as
    LibreOffice writes them (not compared).
 4. Optional: approximate LibreOffice physics effects with motion paths.

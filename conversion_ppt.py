@@ -64,6 +64,7 @@ import argparse
 import colorsys
 import difflib
 import glob
+import html
 import io
 import math
 import os
@@ -79,7 +80,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "2.0"
+__version__ = "2.1"
 
 # --------------------------------------------------------------------------- #
 #  Constants
@@ -131,6 +132,9 @@ GEOM_FIX_MAX_EMU = 360000 * 5      # never "fix" by more than 5 cm (would mean a
 VISUAL_DPI = 50
 VISUAL_PIXEL_THRESHOLD = 48        # 0..255 difference that counts as "changed"
 VISUAL_SLIDE_LIMIT_PCT = 0.3       # % of pixels (beyond a 1-pixel shift) above which a slide is flagged
+VISUAL_FINE_DPI = 150              # "superimposed" check (needs numpy): 1 pixel = 0.17 mm
+VISUAL_FINE_TILE = 24              # pixels (4 mm): each tile that differs is lined up again by shifting it
+VISUAL_FINE_MIN_PIXELS = 6         # pixels in one tile drawn more than 1 pixel away from Impress: not superimposable
 
 # Linux fonts whose character widths are identical to a Windows font.
 METRIC_TWINS = {
@@ -1067,7 +1071,9 @@ def pair_elements(odp_elems, pptx_elems):
     # stand in the drawing order (they come from the master in Impress)
     a = ["ftr" if e.get("pclass") in ("footer", "date-time", "page-number", "header")
          else PPTX_CLASS.get(e["kind"], "other") for e in odp_elems]
-    b = ["ftr" if e.get("phtype") in ("dt", "ftr", "sldNum", "hdr") else e["cls"] for e in pptx_elems]
+    # a connector the repairs redrew as a line shape (fix_connectors) still stands for the ODP connector
+    b = ["ftr" if e.get("phtype") in ("dt", "ftr", "sldNum", "hdr") else
+         "cxn" if e.get("cxn_drawn") else e["cls"] for e in pptx_elems]
     pairs = []
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     for op, i1, i2, j1, j2 in sm.get_opcodes():
@@ -1490,8 +1496,9 @@ def fix_fonts(pkg: Package, doc: OdpDoc, rep: Report, embed: bool, loc: FontLoca
     to_embed, missing_local, not_embeddable = {}, [], []
     for tf in sorted(used, key=str.lower):
         low = tf.lower()
-        if low in SYMBOL_FONTS:
-            continue                     # bullet/symbol fonts: glyph mapping, not text layout
+        if low in SYMBOL_FONTS and low != "opensymbol":
+            continue                     # bullet/symbol fonts: glyph mapping, not text layout (OpenSymbol
+                                         # only appears where fix_bullet_fonts put Impress's bullets back)
         if low in WINDOWS_FONTS:
             if loc.have_fc and not loc.installed(tf):
                 got = loc.rendered_as(tf)
@@ -1622,12 +1629,95 @@ def fix_fonts(pkg: Package, doc: OdpDoc, rep: Report, embed: bool, loc: FontLoca
 # --------------------------------------------------------------------------- #
 # Impress (ODP) spaces lines by each font's own ascent+descent and, between two
 # paragraphs, uses the LARGER of "space below" and "space above".
+_SPC_ATTR = re.compile(r'(<a:(?:rPr|defRPr|endParaRPr)\b[^>]*?\sspc=")(-?\d+)(")')
+
+
+def fix_letter_spacing(pkg: Package, doc: OdpDoc, rep: Report):
+    """LibreOffice up to 24.x converts letter spacing k (1/100 mm) to PPTX as (k*720 - 360) / 254 with
+    integer division: 'no spacing' becomes spc="-1" (-0.01 pt after every letter) and 0.2 cm becomes
+    5.65 pt instead of 5.67 pt. LibreOffice reads its own values back almost unchanged, PowerPoint does
+    not: it adds the spacing after every character, so the error grows along a line. The values are
+    written as Impress has them (26.x writes them correctly; nothing changes then)."""
+    used, exact = set(), {}
+    for root in (doc.content, doc.styles):
+        if root is None:
+            continue
+        for el in root.iter(q("style", "text-properties")):
+            v = ga(el, "fo", "letter-spacing")
+            e = length_emu(v) if v and v != "normal" else None
+            if e is None:
+                continue
+            k = int(round(e / 360.0))                    # LibreOffice keeps 1/100 mm
+            ex = int(round(k * 720 / 254.0))
+            num = k * 720 - 360
+            old = num // 254 if num >= 0 else -((-num) // 254)   # C++ division truncates toward zero
+            used.add(ex)
+            if old != ex:
+                exact[old] = ex
+    for k in list(exact):                   # never "correct" a value that is exact for another spacing
+        if k in used:
+            del exact[k]
+    cnt = {"zero": 0, "round": 0}
+
+    def sub(m):
+        v = int(m.group(2))
+        if v == -1 and -1 not in used:
+            cnt["zero"] += 1
+            return m.group(1) + "0" + m.group(3)
+        if v in exact:
+            cnt["round"] += 1
+            return m.group(1) + str(exact[v]) + m.group(3)
+        return m.group(0)
+    for name in list(pkg.order):
+        if not (name.startswith("ppt/") and name.endswith(".xml")):
+            continue
+        xml = pkg.text(name)
+        if ' spc="' not in xml:
+            continue
+        new = _SPC_ATTR.sub(sub, xml)
+        if new != xml:
+            pkg.set_text(name, new)
+    if cnt["zero"] or cnt["round"]:
+        parts = []
+        if cnt["zero"]:
+            parts.append("removed the tiny letter spacing (-0.01 pt) that LibreOffice's export puts on %d "
+                         "piece(s) of text that have none in Impress" % cnt["zero"])
+        if cnt["round"]:
+            parts.append("restored the exact letter spacing of %d piece(s) of text (LibreOffice rounds it)"
+                         % cnt["round"])
+        rep.add("ok", "Text", "; ".join(parts) + " - PowerPoint adds letter spacing after every letter, "
+                "so it now spaces the letters as Impress does")
+
+
 # PowerPoint (and LibreOffice itself when it opens a PPTX) spaces every line at
 # 1.2 x font size, puts the first baseline 1.0 x font size below the top, and ADDS
 # "space below" and "space above".  Left alone, every multi-line block grows
 # taller in PowerPoint, overflows, and then auto-shrinks or pushes things around.
 # We rewrite each paragraph so the PowerPoint model produces the ODP geometry.
 PPT_LINE = 1.2
+# Impress lays text out on a 600-dpi reference device: a font's ascent and descent are whole
+# pixels there, turned back into 1/100 mm one by one; a line is as tall as the larger of that sum
+# and the text height (ascent + descent converted in one go).  Measured on 6.4, 7.3, 24.2 and 26.8
+# for six fonts at 10-40 pt and 90/100/115 % spacing: exact to 0.01 mm, where the font file's
+# ratios alone are off by up to 0.05 mm per line.
+IMPRESS_REF_DPI = 600.0
+
+
+def _half_up(x: float) -> int:
+    return int(math.floor(x + 0.5))
+
+
+def _impress_font_metrics(size_pt: float, asc_ratio: float, desc_ratio: float):
+    """(ascent, descent) in pt of a font as Impress's text engine uses them for line heights."""
+    hmm = _half_up(size_pt * 2540.0 / 72.0)                  # font height in 1/100 mm
+    px = _half_up(hmm * IMPRESS_REF_DPI / 2540.0)            # ... in pixels of the reference device
+    if px <= 0:
+        return size_pt * asc_ratio, size_pt * desc_ratio
+    to_pt, k = 72.0 / 2540.0, 2540.0 / IMPRESS_REF_DPI
+    apx, dpx = _half_up(asc_ratio * px), _half_up(desc_ratio * px)
+    asc = _half_up(apx * k)
+    height = max(asc + _half_up(dpx * k), _half_up((apx + dpx) * k))
+    return asc * to_pt, (height - asc) * to_pt
 
 _RPR_RE = re.compile(r"<a:(rPr|endParaRPr)\b([^>]*?)(/>|>(.*?)</a:\1>)", re.S)
 
@@ -1936,6 +2026,70 @@ def _line_split(ascent: float, height: float, prop: float, fixed: float | None =
     return ascent + (prop - 1.0) * height, height - ascent
 
 
+def _lines_of(p_xml: str, mets, lines_by_text):
+    """The paragraph's runs line by line as Impress breaks them: [[(size, asc, desc, esc), ...], ...]
+    (mets: the runs' metrics in the order of _para_runs), or None when the line breaks are unknown."""
+    if not lines_by_text:
+        return None
+    texts = []
+    for m in _RPR_RE.finditer(p_xml):                 # the same runs, in the same order, as _para_runs
+        if m.group(1) == "endParaRPr":
+            continue
+        tail = p_xml[m.end():]
+        stop = re.search(r"</a:(?:r|fld|br)>|<a:br\b", tail)
+        texts.append("".join(unescape_xml(t) for t in re.findall(r"<a:t>([^<]*)</a:t>", tail[:stop.start()]))
+                     if stop else "")
+    if not texts or len(texts) != len(mets):
+        return None
+    counts = lines_by_text.get("".join("".join(texts).split()))
+    if not counts or sum(counts) != sum(len("".join(t.split())) for t in texts):
+        return None
+    out = [[] for _ in counts]
+    line, left = 0, counts[0]
+    for t, mt in zip(texts, mets):
+        n = len("".join(t.split()))
+        while left == 0 and n and line < len(counts) - 1:
+            line += 1
+            left = counts[line]
+        out[line].append(mt)                          # a run belongs to every line it has text on
+        while n > left and line < len(counts) - 1:
+            n -= left
+            line += 1
+            left = counts[line]
+            out[line].append(mt)
+        left -= min(n, left)
+    return out if all(out) else None
+
+
+def _fit_line_spacing(per_line, P_imp: float, red: float, newp0: float):
+    """Whole-percent PowerPoint line spacing for a paragraph whose lines (per_line, see _lines_of)
+    differ: the one that keeps every line's baseline nearest to Impress's.  Returns (spacing, Impress
+    (above, below), PowerPoint (above, below)) for the first line's top and the last line's bottom,
+    and how far (pt) PowerPoint's last baseline ends up from Impress's (the next paragraph gap takes
+    it up)."""
+    imp, ppt_m = [], []
+    for mets in per_line:
+        a, d = _line_metrics(mets)
+        imp.append(_line_split(a, a + d, P_imp))
+        pa, pd = _line_metrics([(sz, 1.0, PPT_LINE - 1.0, esc) for sz, _, _, esc in mets])
+        ppt_m.append((pa, pa + pd))
+    best = None
+    lo_, hi_ = max(1, int(round(newp0 * 100)) - 40), int(round(newp0 * 100)) + 40
+    for q in range(lo_, hi_ + 1):
+        if q / 100.0 - red <= 0:
+            continue
+        ppt = [_line_split(a, h, q / 100.0 - red) for a, h in ppt_m]
+        e, worst = 0.0, 0.0
+        for k in range(1, len(ppt)):
+            e += (ppt[k - 1][1] + ppt[k][0]) - (imp[k - 1][1] + imp[k][0])
+            worst = max(worst, abs(e))
+        key = (round(worst, 4), abs(q / 100.0 - newp0))
+        if best is None or key < best[0]:
+            best = (key, q / 100.0, ppt, e)
+    _key, q, ppt, e = best
+    return q, (imp[0][0], imp[-1][1]), (ppt[0][0], ppt[-1][1]), e
+
+
 def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
     """Rewrite line spacing and paragraph gaps of one text body.
     Returns (new_body, first_d) where first_d (pt) is how much lower PowerPoint would put
@@ -1956,6 +2110,7 @@ def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
     na = re.search(r"<a:normAutofit\b[^>]*>", body)
     red = float(_attr(na.group(0), "lnSpcReduction") or 0) / 100000.0 if na else 0.0
     red = red if 0.0 <= red < 0.9 else 0.0
+    drift = [0.0] * len(paras)           # how far the last line ends up from Impress's (pt)
     for i, p_xml in enumerate(xmls):
         runs = _para_runs(p_xml)
         spc = re.search(r"<a:lnSpc>\s*<a:(spcPct|spcPts) val=\"(\d+)\"\s*/>\s*</a:lnSpc>", p_xml)
@@ -1969,7 +2124,8 @@ def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
             if mt is None:
                 st["unknown"].add(tf)
                 break
-            mets.append((sz, mt[0], mt[1], esc))
+            fa, fd = _impress_font_metrics(sz, mt[0], mt[1])
+            mets.append((sz, fa / sz, fd / sz, esc))
         else:
             asc, desc = _line_metrics(mets)                       # Impress: real font metrics
             pasc, pdesc = _line_metrics([(sz, 1.0, PPT_LINE - 1.0, esc) for sz, _, _, esc in mets])
@@ -1977,11 +2133,17 @@ def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
             if fixed is None:
                 # whole percent: LibreOffice reads line spacing as an integer percentage
                 newp = round((P * (1.0 - red) * (asc + desc) / (pasc + pdesc) + red) * 100) / 100.0
-                if abs(newp - P) > 0.0005:
-                    changes[i]["lnSpc"] = '<a:lnSpc><a:spcPct val="%d"/></a:lnSpc>' % round(newp * 100000)
-                    st["par"] += 1
             imp = _line_split(asc, asc + desc, P * (1.0 - red) if fixed is None else P, fixed)
             ppt = _line_split(pasc, pasc + pdesc, newp - red if fixed is None else newp, fixed)
+            per_line = _lines_of(p_xml, mets, st.get("lines")) if fixed is None else None
+            if per_line and len(per_line) > 1:
+                # the lines as Impress breaks them: the spacing that keeps every line nearest to where
+                # Impress puts it (one spacing serves the whole paragraph in PowerPoint)
+                newp, imp, ppt, drift[i] = _fit_line_spacing(per_line, P * (1.0 - red), red, newp)
+                st["lined"] = st.get("lined", 0) + 1
+            if fixed is None and abs(newp - P) > 0.0005:
+                changes[i]["lnSpc"] = '<a:lnSpc><a:spcPct val="%d"/></a:lnSpc>' % round(newp * 100000)
+                st["par"] += 1
             info[i] = (imp, ppt)
             if i == 0:
                 first_d = ppt[0] - imp[0]
@@ -1996,7 +2158,7 @@ def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
             aft = changes[i - 1]["_aft"]
         want = max(aft, bef)
         if info[i - 1] and info[i]:
-            corr = (info[i - 1][0][1] + info[i][0][0]) - (info[i - 1][1][1] + info[i][1][0])
+            corr = (info[i - 1][0][1] + info[i][0][0]) - (info[i - 1][1][1] + info[i][1][0]) - drift[i - 1]
             want += corr
             st.setdefault("corr", {})[i] = max(want, 0.0) - max(aft, bef)
         nb = want - aft
@@ -2083,15 +2245,30 @@ def _invisible_box(sp_xml: str) -> bool:
     return True
 
 
-def fix_text_layout(pkg: Package, loc: FontLocator, rep: Report, tables: bool = False):
-    """tables=False: text boxes and shapes; tables=True: table cells only."""
+def fix_text_layout(pkg: Package, loc: FontLocator, rep: Report, tables: bool = False, para_lines=None):
+    """tables=False: text boxes and shapes; tables=True: table cells only.
+    para_lines: {slide part: {paragraph text: characters on each line}} as Impress breaks the lines
+    (odp_layout_boxes), so that paragraphs whose lines differ (raised or lowered text on some of
+    them) get the spacing that puts every line where Impress puts it."""
     st = {"par": 0, "gap": 0, "box": 0, "cell": 0, "left": 0.0, "unknown": set()}
-    for part in pkg.slide_parts():
+    parts = list(pkg.slide_parts())
+    if not tables:      # text boxes drawn on the master (on every slide), e.g. an institute's name
+        parts += [n for n in pkg.order if re.match(r"ppt/slide(?:Master|Layout)s/slide(?:Master|Layout)\d+\.xml$", n)]
+    for part in parts:
         s = pkg.text(part)
+        on_master = not part.startswith("ppt/slides/")
+        st["lines"] = (para_lines or {}).get(part) or {}
 
         raise_boxes = []
 
         def do_shape_body(mb):
+            if on_master:       # placeholders there only pass their settings on to the slides: leave them,
+                sp0 = max(s.rfind("<p:sp>", 0, mb.start()), s.rfind("<p:sp ", 0, mb.start()))
+                head = s[sp0:mb.start()] if sp0 >= 0 else ""
+                # except footer fields: LibreOffice draws the master's own on every slide when it opens
+                # a PPTX (PowerPoint draws the slide's, which carry their own values)
+                if sp0 < 0 or ("<p:ph" in head and not re.search(r'<p:ph\b[^>]*\btype="(?:dt|ftr|sldNum)"', head)):
+                    return mb.group(0)
             st["corr"] = {}
             body, first_d = _layout_paragraphs(mb.group(0), loc, st)
             ids = re.findall(r'<p:cNvPr\s+id="(\d+)"', s[:mb.start()])
@@ -2141,8 +2318,8 @@ def fix_text_layout(pkg: Package, loc: FontLocator, rep: Report, tables: bool = 
                 continue
             blk = s2[span[0]:span[1]]
             off = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"\s*/>\s*<a:ext cx="(\d+)" cy="(\d+)"\s*/>', blk)
-            if not off or not _invisible_box(blk) or "<p:ph" in blk:
-                continue
+            if not off or not _invisible_box(blk):
+                continue                   # (a placeholder qualifies too: off/ext are its own, not inherited)
             lift = int(round(left))
             new_xf = '<a:off x="%s" y="%d"/><a:ext cx="%s" cy="%d"/>' % (
                 off.group(1), int(off.group(2)) - lift, off.group(3), int(off.group(4)) + lift)
@@ -2347,7 +2524,12 @@ def fix_autogrow(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
 
 def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
     """Every object's box as LibreOffice lays the slides out: ({page name: [(x, y, w, h) EMU]},
-    {page name: [((x, y, w, h), drawn)]} for the custom shapes in drawing order).
+    {page name: [((x, y, w, h), drawn)]} for the custom shapes in drawing order, {page name: [SVG path
+    of each connector's route, in drawing order]}, {page name: [((x0, y0, x1, y1) ink box, font size)
+    EMU of each bullet symbol]}, {page name: {paragraph text without white space: non-space characters
+    on each of its lines, or None if the same text is broken in different ways}}, {page name: {paragraph
+    text without white space: [[(piece of it, (r, g, b) Impress paints it in)] for each time the text
+    is drawn, in drawing order]}}).
     Read from LibreOffice's SVG export, which formats the text first.  Needed because an
     auto-growing text box is stored with the size it had when the file was last saved (files
     written by scripts or opened with other fonts), while Impress recalculates it on opening."""
@@ -2356,13 +2538,13 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
         s = fh.read()
     root = re.search(r"<svg\b[^>]*>", s)
     if not root:
-        return {}, {}
+        return {}, {}, {}, {}, {}, {}
     vb = re.search(r'viewBox="\s*(-?[\d.]+)[\s,]+(-?[\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)\s*"', root.group(0))
     if not vb or float(vb.group(3)) <= 0:
-        return {}, {}
+        return {}, {}, {}, {}, {}, {}
     unit = 360.0                                   # the SVG counts in 1/100 mm: the view box is the slide
     if slide_w and abs(float(vb.group(3)) * unit - slide_w) > 3600:
-        return {}, {}
+        return {}, {}, {}, {}, {}, {}
     marks = []
     for m in re.finditer(r'<g\b[^>]*\bclass="Page"[^>]*>', s):
         nm = re.search(r'\booo:name="([^"]*)"', m.group(0))
@@ -2371,8 +2553,23 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
     marks.append((len(s), None))
     num = r'"(-?[\d.]+)"'
     box_re = re.compile(r'<rect class="BoundingBox"[^>]*?\sx=%s\s+y=%s\s+width=%s\s+height=%s' % (num, num, num, num))
-    out, custom = {}, {}
+    out, custom, routes, bullets, lines, colors = {}, {}, {}, {}, {}, {}
+    # bullet symbols: one glyph outline per character (font units, y up), placed by translate + scale
+    glyph_box = {}
+    for m in re.finditer(r'<g id="bullet-char-template-(\d+)"\s+transform="scale\(([-\d.eE]+),\s*([-\d.eE]+)\)"'
+                         r'[^>]*>\s*<path\b[^>]*\sd="([^"]*)"', s):
+        try:
+            pts = _svg_path_points(m.group(4))     # end and control points: a box that holds the glyph
+            if pts:
+                kx, ky = float(m.group(2)), float(m.group(3))
+                xs, ys = [pt[0] * kx for pt in pts], [pt[1] * ky for pt in pts]
+                glyph_box[m.group(1)] = (min(xs), min(ys), max(xs), max(ys))
+        except (ValueError, IndexError, TypeError):
+            continue
+    bullet_re = re.compile(r'class="BulletChar"[^>]*>\s*<g transform="translate\(([-\d.]+),\s*([-\d.]+)\)"[^>]*>\s*'
+                           r'<use transform="scale\(([-\d.]+),\s*([-\d.]+)\)"\s+xlink:href="#bullet-char-template-(\d+)"')
     shape_re = re.compile(r'<g\b[^>]*\bclass="(?:com\.sun\.star\.drawing\.)?CustomShape"[^>]*>')
+    conn_re = re.compile(r'<g\b[^>]*\bclass="(?:com\.sun\.star\.drawing\.)?ConnectorShape"[^>]*>')
     any_g = re.compile(r'<g\b[^>]*\bclass="')
     drawn_re = re.compile(r'<(?:path|polygon|polyline|ellipse|circle|line|image|use)\b|<rect\b(?![^>]*BoundingBox)')
     for (a, name), (b, _) in zip(marks, marks[1:]):
@@ -2386,7 +2583,137 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
             if bb:
                 lst.append((tuple(float(v) * unit for v in bb.groups()), bool(drawn_re.search(seg))))
         custom[name] = lst
-    return out, custom
+        # connectors in drawing order: the route Impress draws (shortened under arrowheads)
+        rts = []
+        for m in conn_re.finditer(s, a, b):
+            nxt = any_g.search(s, m.end(), b)
+            pm = re.search(r'<path\b[^>]*\sd="([^"]*)"', s[m.end():nxt.start() if nxt else b])
+            rts.append(pm.group(1) if pm else None)
+        routes[name] = rts
+        bl = []
+        for m in bullet_re.finditer(s, a, b):
+            gb = glyph_box.get(m.group(5))
+            if gb:
+                tx, ty, sx, sy = (float(v) for v in m.groups()[:4])
+                xs, ys = (tx + sx * gb[0], tx + sx * gb[2]), (ty + sy * gb[1], ty + sy * gb[3])
+                bl.append(((min(xs) * unit, min(ys) * unit, max(xs) * unit, max(ys) * unit), abs(sy) * unit))
+        bullets[name] = bl
+        # every paragraph's line breaks (non-space characters per line), by the paragraph's text
+        by_text = {}
+        for text, counts in _svg_text_lines(s[a:b]):
+            if by_text.get(text, counts) != counts:
+                counts = None                      # the same text broken differently: ambiguous
+            by_text[text] = counts
+        lines[name] = by_text
+        by_text = {}
+        for text, pieces in _svg_text_colors(s[a:b]):
+            by_text.setdefault(text, []).append(pieces)
+        colors[name] = by_text
+    return out, custom, routes, bullets, lines, colors
+
+
+_SVG_TOK = re.compile(r"<tspan\b([^>]*?)(/?)>|</tspan>|<text\b[^>]*>|</text>|([^<]+)|<[^>]*>")
+
+
+def _svg_text_lines(seg: str):
+    """[(text without white space, (non-space characters on each line, ...))] for every paragraph of
+    the text LibreOffice's SVG export draws in seg, in order.  A line is a baseline of the paragraph's
+    largest text; raised and lowered (smaller) text belongs to the nearest one.  Paragraphs whose
+    lines cannot be told apart this way are left out."""
+    out, para, stack, y = [], None, [], None
+
+    def num(attrs, name):
+        m = re.search(r'\b%s="(-?[\d.]+)(?:px)?"' % name, attrs)
+        return float(m.group(1)) if m else None
+
+    def close_para(pr):
+        if not pr or not pr["parts"]:
+            return
+        top = max(sz for sz, _y, _t in pr["parts"])
+        bases = sorted({round(y_) for sz, y_, _t in pr["parts"] if sz >= 0.9 * top})
+        if not bases:
+            return
+        counts = [0] * len(bases)
+        for sz, y_, t in pr["parts"]:
+            k = min(range(len(bases)), key=lambda j: abs(bases[j] - y_))
+            if abs(bases[k] - y_) > 0.7 * top:
+                return
+            counts[k] += len("".join(t.split()))
+        text = "".join("".join(t for _sz, _y, t in pr["parts"]).split())
+        if text:
+            out.append((text, tuple(counts)))
+
+    for m in _SVG_TOK.finditer(seg):
+        tok = m.group(0)
+        if tok.startswith("<tspan"):
+            attrs = m.group(1)
+            cls = re.search(r'\bclass="([^"]*)"', attrs)
+            cls = cls.group(1) if cls else ""
+            if cls in ("TextParagraph", "ListItem"):
+                close_para(para)
+                para = {"size": num(attrs, "font-size") or 0.0, "parts": []}
+            if cls == "TextPosition" and num(attrs, "y") is not None:
+                y = num(attrs, "y")
+            if not m.group(2):
+                fs = num(attrs, "font-size")
+                stack.append(fs if fs is not None else (stack[-1] if stack else None))
+        elif tok == "</tspan>":
+            if stack:
+                stack.pop()
+        elif tok.startswith("<text") or tok == "</text>":
+            close_para(para)
+            para, stack = None, []
+        elif m.group(3) is not None and para is not None and stack and y is not None:
+            t = unescape_xml(m.group(3))
+            sz = stack[-1] or para["size"]
+            if t and sz:
+                para["parts"].append((sz, y, t))
+    close_para(para)
+    return out
+
+
+def _svg_rgb(v):
+    m = re.match(r"\s*rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*$", v or "")
+    if m:
+        return tuple(min(255, int(x)) for x in m.groups())
+    return _hex_rgb(v) if (v or "").strip().startswith("#") else None
+
+
+def _svg_text_colors(seg: str):
+    """[(text without white space, [(piece without white space, (r, g, b) or None)])] for every paragraph
+    of the text LibreOffice's SVG export draws in seg: the colour Impress paints each piece of text in
+    (an 'automatic' colour already decided, white or black, as Impress shows it)."""
+    out, para, stack = [], None, []
+
+    def close_para(pr):
+        if pr and pr["parts"]:
+            text = "".join(t for t, _c in pr["parts"])
+            if text:
+                out.append((text, pr["parts"]))
+
+    for m in _SVG_TOK.finditer(seg):
+        tok = m.group(0)
+        if tok.startswith("<tspan"):
+            attrs = m.group(1)
+            cls = re.search(r'\bclass="([^"]*)"', attrs)
+            if cls and cls.group(1) in ("TextParagraph", "ListItem"):
+                close_para(para)
+                para = {"parts": []}
+            if not m.group(2):
+                fm = re.search(r'\bfill="([^"]*)"', attrs)
+                stack.append(_svg_rgb(fm.group(1)) if fm else (stack[-1] if stack else None))
+        elif tok == "</tspan>":
+            if stack:
+                stack.pop()
+        elif tok.startswith("<text") or tok == "</text>":
+            close_para(para)
+            para, stack = None, []
+        elif m.group(3) is not None and para is not None and stack:
+            t = "".join(unescape_xml(m.group(3)).split())
+            if t:
+                para["parts"].append((t, stack[-1]))
+    close_para(para)
+    return out
 
 
 def unescape_xml(v: str) -> str:
@@ -2525,6 +2852,79 @@ def _footer_block(src: str, ph: str, value, nid: int, number: int):
     newp = "<a:p>%s%s%s</a:p>" % (ppr.group(1) if ppr else "", run, end.group(0) if end else "")
     body = body[:para.start()] + newp + "</p:txBody>"
     return blk[:tb.start()] + body + blk[tb.end():]
+
+
+def _ph_source(xml: str, ph: str):
+    m = re.search(r'<p:sp>(?:(?!</p:sp>).)*?<p:ph\b[^>]*\btype="%s"[^>]*/>.*?</p:sp>' % ph, xml or "", re.S)
+    return m.group(0) if m else None
+
+
+def _add_rpr_props(rpr: str, sz, latin) -> str:
+    """A run-properties tag with sz and <a:latin> added where it has none of its own."""
+    m = re.match(r"<a:(rPr|endParaRPr)\b([^>]*?)(/?)>", rpr)
+    if not m:
+        return rpr
+    tag, attrs, empty = m.groups()
+    if sz and not re.search(r'\bsz="', attrs):
+        attrs += ' sz="%s"' % sz
+    inner = "" if empty else rpr[m.end():rpr.rfind("</a:%s>" % tag)]
+    if latin and "<a:latin" not in inner:
+        k = re.search(r"<a:(?:ea|cs|sym|hlinkClick|hlinkMouseOver|rtl|extLst)\b", inner)
+        k = k.start() if k else len(inner)
+        inner = inner[:k] + '<a:latin typeface="%s"/>' % latin + inner[k:]
+    return "<a:%s%s>%s</a:%s>" % (tag, attrs, inner, tag) if inner else "<a:%s%s/>" % (tag, attrs)
+
+
+def fix_footer_props(pkg: Package):
+    """LibreOffice writes the slide's date / footer / slide-number fields as bare text: size, font, margins
+    and anchoring are only inherited from the master. Written out on the slide (same values, so nothing
+    changes by itself), the text-layout repair can place their text where Impress draws it - without them
+    it cannot measure the text and PowerPoint's line model puts it about 1.5 pt lower."""
+    n = 0
+    for part in pkg.slide_parts():
+        s = pkg.text(part)
+        sources = []
+        for lay in pkg.related(part, "/slideLayout"):
+            sources.append(pkg.text(lay))
+            sources += [pkg.text(m) for m in pkg.related(lay, "/slideMaster")]
+
+        def one(mm):
+            blk = mm.group(0)
+            ph = re.search(r'<p:ph\b[^>]*\btype="(dt|ftr|sldNum)"', blk).group(1)
+            inh_body, sz, latin = {}, None, None
+            for src in (_ph_source(x, ph) for x in sources):
+                if not src:
+                    continue
+                bp = re.search(r"<a:bodyPr\b([^>]*?)/?>", src)
+                for a in ("lIns", "tIns", "rIns", "bIns", "anchor"):
+                    v = _attr(bp.group(1), a) if bp else None
+                    if v is not None and a not in inh_body:
+                        inh_body[a] = v
+                l1 = re.search(r"<a:lvl1pPr\b(?:[^>]*[^/>])?>(.*?)</a:lvl1pPr>", src, re.S)
+                d = re.search(r"<a:defRPr\b([^>]*?)(/>|>(.*?)</a:defRPr>)", l1.group(1), re.S) if l1 else None
+                if d:
+                    sz = sz or _attr(d.group(1), "sz")
+                    lt = re.search(r'<a:latin\b[^>]*\btypeface="([^"]*)"', d.group(3) or "")
+                    latin = latin or (lt.group(1) if lt else None)
+            out = blk
+            bp = re.search(r"<a:bodyPr\b([^>]*?)(/?)>", out)
+            if bp:
+                attrs = bp.group(1)
+                for a in ("lIns", "tIns", "rIns", "bIns", "anchor"):
+                    if a in inh_body and not re.search(r'\b%s="' % a, attrs):
+                        attrs += ' %s="%s"' % (a, inh_body[a])
+                out = out[:bp.start()] + "<a:bodyPr%s%s>" % (attrs, bp.group(2)) + out[bp.end():]
+            if sz or latin:     # runs and fields without properties of their own get an empty set first
+                out = re.sub(r"<a:r>(?!\s*<a:rPr\b)", "<a:r><a:rPr/>", out)
+                out = re.sub(r"(<a:fld\b[^>]*[^/]>)(?!\s*<a:rPr\b)", r"\1<a:rPr/>", out)
+            out = re.sub(r"<a:(rPr|endParaRPr)\b[^>]*/>|<a:(rPr|endParaRPr)\b[^>]*>.*?</a:\2>",
+                         lambda r: _add_rpr_props(r.group(0), sz, latin), out, flags=re.S)
+            return out
+        s2 = _FOOTER_SP_RE.sub(one, s)
+        if s2 != s:
+            pkg.set_text(part, s2)
+            n += 1
+    return n
 
 
 def fix_footers(pkg: Package, doc: OdpDoc, oslides, rep: Report):
@@ -2958,6 +3358,109 @@ def odp_cell_fills(doc: OdpDoc, tbl):
 
 
 
+def odp_cell_padding(doc: OdpDoc, tbl):
+    """{(row, col): (top, bottom) in EMU}: the space Impress keeps above and below the text of each table
+    cell - from the cell's own style, then its row's cell style (a table design's style, with its
+    parents), then the drawing style 'standard', which cells without a design fall back to."""
+    cache = {}
+
+    def find(names, attr):
+        for name in names:
+            seen = set()
+            while name and name not in seen:
+                seen.add(name)
+                st = doc.st.get(("table-cell", name))
+                if st is None:
+                    break
+                for pr in st:
+                    if local(pr.tag) == "graphic-properties":
+                        v = ga(pr, "fo", attr)
+                        v = ga(pr, "fo", "padding") if v is None else v
+                        if v is not None:
+                            return length_emu(v)
+                name = ga(st, "style", "parent-style-name")
+        v = doc.style_prop("graphic", "standard", "fo", attr)
+        v = doc.style_prop("graphic", "standard", "fo", "padding") if v is None else v
+        return length_emu(v)
+
+    def pad(names):
+        if names not in cache:
+            t, b = find(names, "padding-top"), find(names, "padding-bottom")
+            cache[names] = (t, b) if t is not None and b is not None and t >= 0 and b >= 0 else None
+        return cache[names]
+    out, r = {}, 0
+    for row in tbl.iter(q("table", "table-row")):
+        rrep = min(_int(ga(row, "table", "number-rows-repeated")), 500)
+        dflt = ga(row, "table", "default-cell-style-name")
+        cells = [c for c in row if c.tag in (q("table", "table-cell"), q("table", "covered-table-cell"))]
+        for _ in range(rrep):
+            c = 0
+            for cell in cells:
+                v = pad((ga(cell, "table", "style-name"), dflt))
+                for _ in range(min(_int(ga(cell, "table", "number-columns-repeated")), 500)):
+                    if v:
+                        out[(r, c)] = v
+                    c += 1
+            r += 1
+    return out
+
+
+def fix_cell_padding(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
+    """LibreOffice writes the left and right space inside table cells but not the space above and below
+    the text, so PowerPoint uses its own 0.127 cm where Impress has e.g. 0.125 cm (or a design's 0.1 cm).
+    In a row only just tall enough for its text that is enough for the row to grow, and down a table
+    the rows drift.  The ODP's values are written into every cell."""
+    n = 0
+    for sl in pairs_by_slide:
+        for o, p in sl:
+            if o["kind"] != "table" or p["tag"] != "graphicFrame" or o.get("table") is None:
+                continue
+            pads = odp_cell_padding(doc, o["table"])
+            if not pads:
+                continue
+            xml = pkg.text(p["part"])
+            span = shape_span(xml, p["id"], "graphicFrame")
+            if not span:
+                continue
+            seg = xml[span[0]:span[1]]
+            r = -1
+
+            def one_row(mrow):
+                nonlocal r
+                r += 1
+                ci = -1
+
+                def one_cell(mc):
+                    nonlocal ci, n
+                    ci += 1
+                    want = pads.get((r, ci))
+                    tc = mc.group(0)
+                    if not want:
+                        return tc
+                    add = "".join(' %s="%d"' % (a, round(v)) for a, v in (("marT", want[0]), ("marB", want[1])))
+                    tp = re.search(r"<a:tcPr\b([^>]*?)(/?)>", tc)
+                    if tp and re.search(r'\bmar[TB]="', tp.group(1)):
+                        return tc                     # LibreOffice wrote them: left as they are
+                    if all(abs(v - 45720) < 1 for v in want):
+                        return tc                     # PowerPoint's default already
+                    n += 1
+                    if not tp:
+                        k = tc.rfind("</a:txBody>")
+                        if k < 0:
+                            n -= 1
+                            return tc
+                        k += len("</a:txBody>")
+                        return tc[:k] + "<a:tcPr%s/>" % add + tc[k:]
+                    return tc[:tp.start()] + "<a:tcPr%s%s%s>" % (tp.group(1), add, tp.group(2)) + tc[tp.end():]
+                return re.sub(r"<a:tc\b[^>]*(?<!/)>.*?</a:tc>", one_cell, mrow.group(0), flags=re.S)
+            seg2 = re.sub(r"<a:tr\b[^>]*>.*?</a:tr>", one_row, seg, flags=re.S)
+            if seg2 != seg:
+                pkg.set_text(p["part"], xml[:span[0]] + seg2 + xml[span[1]:])
+    if n:
+        rep.add("ok", "Tables", "the space above and below the text of %d table cell(s) written as Impress has it "
+                "(LibreOffice leaves it out, and PowerPoint's own is slightly larger, which lets rows grow)" % n)
+
+
 _TILE_ALIGN = {"top-left": "tl", "top": "t", "top-right": "tr", "left": "l", "center": "ctr", "right": "r",
                "bottom-left": "bl", "bottom": "b", "bottom-right": "br"}
 
@@ -3135,6 +3638,178 @@ def _link_plan(doc: OdpDoc, o, keys):
     return [next(iter(flags[k])) if len(flags.get(k, ())) == 1 else None for k in keys]
 
 
+_RPR_AFTER_FILL = ("<a:effectLst", "<a:effectDag", "<a:highlight", "<a:uLnTx", "<a:uLn>", "<a:uLn ", "<a:uFillTx",
+                   "<a:uFill>", "<a:latin", "<a:ea ", "<a:cs ", "<a:sym ", "<a:hlinkClick", "<a:hlinkMouseOver",
+                   "<a:rtl", "<a:extLst")
+_RPR_FILLS = re.compile(r"<a:(?:solidFill|gradFill|noFill|blipFill|pattFill|grpFill)\b")
+
+
+def _rpr_has_fill(rpr: str) -> bool:
+    inner = re.sub(r"<a:ln\b.*?</a:ln>|<a:highlight>.*?</a:highlight>|<a:uFill>.*?</a:uFill>", "", rpr, flags=re.S)
+    return bool(_RPR_FILLS.search(inner))
+
+
+def _rpr_with_fill(rpr: str, rgb) -> str:
+    """A run's properties with a plain text colour added (in the place the schema wants it)."""
+    fill = '<a:solidFill><a:srgbClr val="%02X%02X%02X"/></a:solidFill>' % tuple(rgb)
+    tag = re.match(r"<a:(\w+)", rpr).group(1)
+    if rpr.endswith("/>"):
+        return rpr[:-2] + ">" + fill + "</a:%s>" % tag
+    start = rpr.find(">") + 1
+    ln = re.match(r"\s*(?:<a:ln\b[^>]*/>|<a:ln\b.*?</a:ln>)", rpr[start:], re.S)
+    if ln:
+        k = start + ln.end()
+    else:
+        cut = [rpr.find(t, start) for t in _RPR_AFTER_FILL if rpr.find(t, start) >= 0]
+        k = min(cut) if cut else rpr.rfind("</a:%s>" % tag)
+    return rpr[:k] + fill + rpr[k:]
+
+
+def _inherited_text_rgb(pkg: Package, part: str):
+    """The colour PowerPoint gives text without a colour of its own in a shape or table that is no
+    placeholder: the master's 'other' text style, else the presentation's default text style, else the
+    theme's text colour.  None when it cannot be told."""
+    cols = theme_colors(pkg, part)
+    lay = pkg.related(part, "/slideLayout")
+    mas = pkg.related(lay[0], "/slideMaster") if lay else []
+    srcs = []
+    if mas:
+        m = re.search(r"<p:otherStyle>.*?</p:otherStyle>", pkg.text(mas[0]), re.S)
+        srcs.append(m.group(0) if m else "")
+    if "ppt/presentation.xml" in pkg.parts:
+        m = re.search(r"<p:defaultTextStyle>.*?</p:defaultTextStyle>", pkg.text("ppt/presentation.xml"), re.S)
+        srcs.append(m.group(0) if m else "")
+    for src in srcs:
+        lv = re.search(r"<a:lvl1pPr\b.*?</a:lvl1pPr>", src, re.S)
+        d = re.search(r"<a:defRPr\b[^>]*>(.*?)</a:defRPr>", lv.group(0), re.S) if lv else None
+        f = re.search(r"<a:solidFill>\s*<a:(srgbClr|schemeClr|sysClr)\b([^>]*)", d.group(1), re.S) if d else None
+        if f:
+            if f.group(1) == "srgbClr":
+                return _hex_rgb(_attr(f.group(2), "val"))
+            if f.group(1) == "sysClr":
+                return _hex_rgb(_attr(f.group(2), "lastClr"))
+            return cols.get(_attr(f.group(2), "val") or "")
+    return cols.get("tx1")
+
+
+def fix_auto_text_color(pkg: Package, para_colors, rep: Report):
+    """Text whose colour is 'automatic' in Impress is painted white on a dark fill and black otherwise.
+    LibreOffice 7.3 and older write no colour for it; PowerPoint then uses its default text colour
+    (black), so white text on a dark box would turn dark.  Every run without a colour of its own, in
+    shapes and table cells that are no placeholders, gets the colour Impress paints it in (read from
+    Impress's own drawing of the slide, the SVG export) where that differs from PowerPoint's default.
+    LibreOffice 7.3 also writes masters without any text colour, so on a dark slide PowerPoint would show
+    titles and body text black: placeholders are treated the same way, and where the master or layout
+    sets text colours of its own, Impress's colour is always written out.  LibreOffice 24.2 writes white
+    for automatic text in dark table cells (also in its dark table designs) although Impress draws it
+    black: a plain colour in a table cell that Impress does not show is replaced by Impress's colour.
+    A paragraph is found by its text; a text drawn more than once on a slide in different colours is
+    matched by its order on the slide, and left alone if the two do not count the same."""
+    done = fixed = 0
+    plain_fill = re.compile(r'<a:solidFill>\s*<a:srgbClr val="([0-9A-Fa-f]{6})"\s*/>\s*</a:solidFill>')
+    para_re = re.compile(r"<a:p>.*?</a:p>|<a:p\b[^>]*[^/]>.*?</a:p>", re.S)
+    run_re = re.compile(r"<a:(r|fld)\b[^>]*>.*?</a:\1>", re.S)
+
+    def run_texts(p_xml):
+        runs = list(run_re.finditer(p_xml))
+        return runs, ["".join(unescape_xml("".join(re.findall(r"<a:t>([^<]*)</a:t>", r.group(0)))).split())
+                      for r in runs]
+    for part, by_text in (para_colors or {}).items():
+        if not by_text or part not in pkg.parts:
+            continue
+        s = pkg.text(part)
+        default = _inherited_text_rgb(pkg, part)
+        lay = pkg.related(part, "/slideLayout")
+        mas = pkg.related(lay[0], "/slideMaster") if lay else []
+        coloured = re.compile(r"<a:(?:rPr|defRPr)\b[^>]*[^/]>(?:(?!</a:(?:rPr|defRPr)>).)*?<a:(?:solidFill|gradFill)>", re.S)
+        ph_default = default
+        for lp in (lay[:1] + mas[:1]):          # text colours set on the layout or master: not followed here
+            if any(coloured.search(seg) for seg in re.findall(
+                    r"<p:txStyles>.*?</p:txStyles>|<p:txBody>.*?</p:txBody>", pkg.text(lp), re.S)):
+                ph_default = None
+        bodies = list(re.finditer(r"<p:txBody>.*?</p:txBody>|<a:txBody>.*?</a:txBody>", s, re.S))
+        count = {}
+        for mb in bodies:                         # how often each paragraph text is on the slide
+            for mp in para_re.finditer(mb.group(0)):
+                t = "".join(run_texts(mp.group(0))[1])
+                count[t] = count.get(t, 0) + 1
+        seen = {}
+
+        def do_para(mp, placeholder, in_table):
+            nonlocal done, fixed
+            p_xml = mp.group(0)
+            runs, texts = run_texts(p_xml)
+            whole = "".join(texts)
+            k = seen.get(whole, 0)
+            seen[whole] = k + 1
+            occ = by_text.get(whole)
+            if not whole or not occ:
+                return p_xml
+            if all(o == occ[0] for o in occ):
+                pieces = occ[0]
+            elif len(occ) == count.get(whole) and k < len(occ):
+                pieces = occ[k]
+            else:
+                return p_xml
+            chars = [c for t, c in pieces for _ in t]
+            if len(chars) != len(whole):
+                return p_xml
+            out, last, pos = [], 0, 0
+            for r, t in zip(runs, texts):
+                want = set(chars[pos:pos + len(t)])
+                pos += len(t)
+                rm = re.search(r"<a:rPr\b[^>]*/>|<a:rPr\b.*?</a:rPr>", r.group(0), re.S)
+                if not t or len(want) != 1 or None in want or not rm:
+                    continue
+                rgb = want.pop()
+                if _rpr_has_fill(rm.group(0)):
+                    rpr = rm.group(0)
+                    pf = plain_fill.findall(rpr)
+                    if not in_table or len(pf) != 1 or "<a:ln" in rpr or "Shdw" in rpr or \
+                            len(_RPR_FILLS.findall(rpr)) != 1:
+                        continue
+                    if max(abs(a - b) for a, b in zip(rgb, _hex_rgb(pf[0]))) <= 2:
+                        continue
+                    run = r.group(0)
+                    rpr2 = plain_fill.sub('<a:solidFill><a:srgbClr val="%02X%02X%02X"/></a:solidFill>' % tuple(rgb),
+                                          rpr)
+                    out.append(p_xml[last:r.start()] + run[:rm.start()] + rpr2 + run[rm.end():])
+                    last = r.end()
+                    fixed += 1
+                    continue
+                base = ph_default if placeholder else default
+                if base is not None and max(abs(a - b) for a, b in zip(rgb, base)) <= 2:
+                    continue                      # PowerPoint shows that colour anyway
+                run = r.group(0)
+                run = run[:rm.start()] + _rpr_with_fill(rm.group(0), rgb) + run[rm.end():]
+                out.append(p_xml[last:r.start()] + run)
+                last = r.end()
+                done += 1
+            return "".join(out) + p_xml[last:] if out else p_xml
+
+        pieces_out, last = [], 0
+        for mb in bodies:
+            body = mb.group(0)
+            placeholder, in_table = False, body.startswith("<a:txBody>")
+            if body.startswith("<p:txBody>"):
+                sp0 = max(s.rfind("<p:sp>", 0, mb.start()), s.rfind("<p:sp ", 0, mb.start()))
+                placeholder = sp0 >= 0 and "<p:ph" in s[sp0:mb.start()]
+            body2 = para_re.sub(lambda mp: do_para(mp, placeholder, in_table), body)
+            pieces_out.append(s[last:mb.start()] + body2)
+            last = mb.end()
+        s2 = "".join(pieces_out) + s[last:]
+        if s2 != s:
+            pkg.set_text(part, s2)
+    if done:
+        rep.add("ok", "Text", "%d piece(s) of text got the colour Impress shows written out (such as 'automatic' "
+                "text, which Impress paints white on a dark fill; PowerPoint has no automatic colour and would "
+                "have used its default colour)" % done)
+    if fixed:
+        rep.add("ok", "Text", "%d piece(s) of table text get the colour Impress shows instead of the one "
+                "LibreOffice's export wrote (LibreOffice 24.2 writes white for 'automatic' text in dark cells, "
+                "where its Impress draws it black)" % fixed)
+
+
 def fix_hyperlink_color(pkg: Package, rep: Report, doc: OdpDoc = None, pairs=None):
     """Linked text gets the colour Impress shows: its own colour, or Impress' link colour (dark blue)
     when the text has no colour of its own. PowerPoint would paint every link in the theme's link colour."""
@@ -3194,7 +3869,13 @@ def reader_workaround_parts(parts: dict) -> int:
     picture shows what PowerPoint does with the delivered file (that file is not changed):
     - LibreOffice 6.4 keeps a text highlight on for every later run of the text body;
     - LibreOffice 6.4 ignores 'keep the text colour' on links and paints them in the theme's link
-      colour (the link itself is left out of the copy; its text keeps its own colour).
+      colour (the link itself is left out of the copy; its text keeps its own colour);
+    - LibreOffice gives a straight line of zero height (or width) a height of 0.01 mm, so a
+      horizontal line is drawn very slightly slanted and a thin one comes out faint in the picture
+      (the copy draws it as a freeform whose two ends lie at the same height);
+    - LibreOffice 26.8 turns a shape that is flipped up-down (flipV) half a turn about its corner
+      instead of its centre, so it lands a shape's width and height away (the copy writes the same
+      shape as a half turn plus a left-right flip, which every version draws in its place).
     Returns how many places were adjusted."""
     clear = '<a:highlight><a:srgbClr val="FFFFFF"><a:alpha val="0"/></a:srgbClr></a:highlight>'
     n = 0
@@ -3222,13 +3903,43 @@ def reader_workaround_parts(parts: dict) -> int:
         nonlocal n
         n += 1
         return ""
+
+    def flat_line(m):
+        nonlocal n
+        cx, cy = int(m.group(2)), int(m.group(3))
+        if cx and cy:
+            return m.group(0)
+        n += 1
+        end = '<a:pt x="1" y="0"/>' if cy == 0 else '<a:pt x="0" y="1"/>'
+        return m.group(1) + ('<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/>'
+                             '<a:pathLst><a:path w="1" h="1" fill="none"><a:moveTo><a:pt x="0" y="0"/></a:moveTo>'
+                             '<a:lnTo>%s</a:lnTo></a:path></a:pathLst></a:custGeom>' % end)
+    def half_turn(m):
+        nonlocal n
+        b = m.group(0)
+        xm = re.search(r"<a:xfrm\b[^>]*>", b)
+        if not xm or not re.search(r'\bflipV="(1|true)"', xm.group(0)) \
+                or re.search(r'<a:prstGeom prst="(?:line|straightConnector1)"', b):
+            return b
+        t = xm.group(0)
+        rm = re.search(r'\brot="(-?\d+)"', t)
+        rot = ((int(rm.group(1)) if rm else 0) + 10800000) % 21600000
+        fh = bool(re.search(r'\bflipH="(1|true)"', t))
+        t = re.sub(r'\s(?:rot|flipH|flipV)="[^"]*"', "", t)
+        extra = (' rot="%d"' % rot if rot else "") + ("" if fh else ' flipH="1"')
+        t = t[:-2] + extra + "/>" if t.endswith("/>") else t[:-1] + extra + ">"
+        n += 1
+        return b[:xm.start()] + t + b[xm.end():]
     for name in list(parts):
         if not re.match(r"ppt/slides/slide\d+\.xml$", name):
             continue
         s = parts[name].decode("utf-8") if isinstance(parts[name], bytes) else parts[name]
         s2 = re.sub(r"<(p|a):txBody>.*?</\1:txBody>", body, s, flags=re.S)
+        s2 = re.sub(r"<p:sp>(?:(?!</p:sp>).)*</p:sp>", half_turn, s2, flags=re.S)
         s2 = re.sub(r'<a:hlinkClick\b[^>]*>(?:(?!</a:hlinkClick>).)*?<ahyp:hlinkClr\b[^>]*val="tx"[^>]*/>'
                     r'(?:(?!</a:hlinkClick>).)*?</a:hlinkClick>', link, s2, flags=re.S)
+        s2 = re.sub(r'(<a:ext cx="(\d+)" cy="(\d+)"\s*/>\s*</a:xfrm>\s*)<a:prstGeom prst="(?:line|straightConnector1)">'
+                    r'\s*(?:<a:avLst\s*/>)?\s*</a:prstGeom>', flat_line, s2)
         if s2 != s:
             parts[name] = s2.encode("utf-8")
     return n
@@ -3317,6 +4028,17 @@ class EnhancedGeometry:
         self.consts = consts
         self.cache = {}
         self.busy = set()
+        self.stretch = None          # (x ratio, y ratio, viewBox width, viewBox height) of a stretched shape
+
+    def stretch_point(self, tx, x, ty, y):
+        """A point as Impress reads it in a shape with a stretch point: a plain number equal to the
+        full width (height) means the far edge, which moves out when the shape is wider (taller)."""
+        xr, yr, vw, vh = self.stretch
+        if re.match(r"\d+$", tx) and x == vw:
+            x *= xr
+        if re.match(r"\d+$", ty) and y == vh:
+            y *= yr
+        return x, y
 
     @staticmethod
     def _compile(formula: str):
@@ -3408,6 +4130,9 @@ def enhanced_outline(path: str, eg: EnhancedGeometry):
         if i + n > len(toks) or not all(is_param(t) for t in toks[i:i + n]):
             raise ValueError("short shape path")
         vals = [eg.value(t) for t in toks[i:i + n]]
+        if eg.stretch and cmd not in "TU":       # points: Impress stretches a plain full width/height
+            for k in range(0, n - 1, 2):
+                vals[k], vals[k + 1] = eg.stretch_point(toks[i + k], vals[k], toks[i + k + 1], vals[k + 1])
         i += n
         return vals
 
@@ -3457,7 +4182,9 @@ def enhanced_outline(path: str, eg: EnhancedGeometry):
             if cmd == "S":
                 stroke = False
                 continue
-            if cmd in "HIJK":                    # shading of the fill: ignored (fill colour kept)
+            if cmd in "HIJK":                    # shading of the fill: darker or lighter than the fill colour
+                if fill:
+                    fill = {"H": "darken", "I": "darkenLess", "J": "lighten", "K": "lightenLess"}[cmd]
                 continue
         elif not is_param(t):
             raise ValueError("unsupported shape command %r" % t)
@@ -3528,47 +4255,91 @@ def enhanced_outline(path: str, eg: EnhancedGeometry):
     return groups
 
 
-def odp_shape_outline(eg_el, size_emu):
-    """custGeom XML that draws an ODP custom shape exactly as Impress does, or None."""
+def _odp_enhanced(eg_el, size_emu):
+    """The pieces Impress draws an ODP custom shape from, or None: (evaluator, path, text-area
+    tokens, viewBox (x, y, w, h), stretch ratios (x, y)).  A shape with a stretch point keeps the
+    part beyond it at its size when it is wider (taller) than square: Impress scales such a shape by
+    its height (width) and moves the far edge ('right', 'bottom' and a plain full width) out."""
     kind = ga(eg_el, "draw", "type", "")
     path = ga(eg_el, "draw", "enhanced-path")
-    formulas = [ga(e, "draw", "formula", "0") for e in eg_el.findall(q("draw", "equation"))]
-    names = [ga(e, "draw", "name", "") for e in eg_el.findall(q("draw", "equation"))]
-    if any(n != "f%d" % k for k, n in enumerate(names)):
+    eqs = eg_el.findall(q("draw", "equation"))
+    if any(ga(e, "draw", "name", "") != "f%d" % k for k, e in enumerate(eqs)):
         return None                              # equations not in the usual f0, f1 ... order
+    formulas = [ga(e, "draw", "formula", "0") for e in eqs]
     mods_txt = (ga(eg_el, "draw", "modifiers", "") or "").split()
     areas = ga(eg_el, "draw", "text-areas", "")
-    vb = (ga(eg_el, "svg", "viewBox", "") or "0 0 21600 21600").split()
     if not path:
         if kind not in BUILTIN_PATHS:
             return None
         path, formulas, defaults, areas = BUILTIN_PATHS[kind]
         mods_txt = mods_txt or [str(v) for v in defaults]
     try:
-        vx, vy, vw, vh = [float(v) for v in vb]
+        vx, vy, vw, vh = [float(v) for v in (ga(eg_el, "svg", "viewBox", "") or "0 0 21600 21600").split()]
         mods = [float(v) for v in mods_txt]
+        xref = ga(eg_el, "draw", "path-stretchpoint-x")
+        yref = ga(eg_el, "draw", "path-stretchpoint-y")
+        xref = float(xref) if xref not in (None, "") else None
+        yref = float(yref) if yref not in (None, "") else None
     except ValueError:
         return None
-    if vw <= 0 or vh <= 0:
+    w, h = float(size_emu[0]), float(size_emu[1])
+    if vw <= 0 or vh <= 0 or w <= 0 or h <= 0:
         return None
-    w_emu, h_emu = size_emu
-    consts = {"pi": math.pi, "left": vx, "top": vy, "right": vx + vw, "bottom": vy + vh, "width": vw,
-              "height": vh, "logwidth": w_emu / 360.0, "logheight": h_emu / 360.0, "xstretch": 0.0,
-              "ystretch": 0.0, "hasstroke": 1.0, "hasfill": 1.0}
+    xr = w / h if xref is not None and w > h else 1.0
+    yr = h / w if yref is not None and h > w else 1.0
+    # as LibreOffice's EnhancedCustomShape2d: 'right' = (left + width) * ratio, and only a plain number
+    # equal to the width (not left + width) is stretched - even for a viewBox that does not start at 0
+    consts = {"pi": math.pi, "left": vx, "top": vy, "right": (vx + vw) * xr, "bottom": (vy + vh) * yr,
+              "width": vw, "height": vh, "logwidth": w / 360.0, "logheight": h / 360.0,
+              "xstretch": xref or 0.0, "ystretch": yref or 0.0, "hasstroke": 1.0, "hasfill": 1.0}
+    eg = EnhancedGeometry(formulas, mods, consts)
+    if xr != 1.0 or yr != 1.0:
+        eg.stretch = (xr, yr, vw, vh)
+    return eg, path, (areas or "").split(), (vx, vy, vw, vh), (xr, yr)
+
+
+def odp_text_area(eg_el, size_emu):
+    """(left, top, right, bottom) of the area Impress lays text out in inside a custom shape, in EMU
+    from the shape's top-left corner (as if not mirrored), or None when the ODP names none.  Impress
+    takes the first of draw:text-areas, and the whole shape when that area is empty or inverted; an
+    area reaching outside the shape is kept as it is (EnhancedCustomShape2d::GetTextRect does not clamp)."""
+    if not ga(eg_el, "draw", "enhanced-path"):
+        return None                              # no outline stored: Impress uses the whole shape
     try:
-        eg = EnhancedGeometry(formulas, mods, consts)
+        e = _odp_enhanced(eg_el, size_emu)
+        if e is None or len(e[2]) < 4:
+            return None
+        eg, _path, toks, (vx, vy, vw, vh), (xr, yr) = e
+        x0, y0 = eg.stretch_point(toks[0], eg.value(toks[0]), toks[1], eg.value(toks[1])) if eg.stretch \
+            else (eg.value(toks[0]), eg.value(toks[1]))
+        x1, y1 = eg.stretch_point(toks[2], eg.value(toks[2]), toks[3], eg.value(toks[3])) if eg.stretch \
+            else (eg.value(toks[2]), eg.value(toks[3]))
+    except Exception:                            # a formula this writer cannot follow
+        return None
+    w, h = float(size_emu[0]), float(size_emu[1])
+    sx, sy = w / vw / xr, h / vh / yr
+    l_, t_, r_, b_ = (x0 - vx) * sx, (y0 - vy) * sy, (x1 - vx) * sx, (y1 - vy) * sy
+    if r_ - l_ < 360 or b_ - t_ < 360:           # (as Impress: below 0.01 mm the whole shape)
+        return (0.0, 0.0, w, h)
+    return (l_, t_, r_, b_)
+
+
+def odp_shape_outline(eg_el, size_emu):
+    """custGeom XML that draws an ODP custom shape exactly as Impress does (text area included),
+    or None."""
+    try:
+        e = _odp_enhanced(eg_el, size_emu)
+        if e is None:
+            return None
+        eg, path, _toks, (vx, vy, vw, vh), (xr, yr) = e
         groups = enhanced_outline(path, eg)
-        rect = None
-        if areas:
-            av = [eg.value(t) for t in areas.split()[:4]]
-            if len(av) == 4:
-                rect = av
+        rect = odp_text_area(eg_el, size_emu)
     except Exception:                            # any formula this writer cannot follow: keep LibreOffice's
         return None
     if not groups:
         return None
     S = 10.0                                     # path units: 1/10 of the shape's viewBox unit
-    W, H = int(round(vw * S)), int(round(vh * S))
+    W, H = int(round(vw * xr * S)), int(round(vh * yr * S))
 
     def pt(p):
         return '<a:pt x="%d" y="%d"/>' % (round((p[0] - vx) * S), round((p[1] - vy) * S))
@@ -3587,18 +4358,172 @@ def odp_shape_outline(eg_el, size_emu):
         if not body or not body[0].startswith("<a:moveTo>"):
             return None
         paths.append('<a:path w="%d" h="%d"%s%s>%s</a:path>' % (
-            W, H, "" if fill else ' fill="none"', "" if stroke else ' stroke="0"', "".join(body)))
+            W, H, ' fill="none"' if fill is False else ("" if fill is True else ' fill="%s"' % fill),
+            "" if stroke else ' stroke="0"', "".join(body)))
     gd = ""
     rect_xml = '<a:rect l="l" t="t" r="r" b="b"/>'
     if rect:
-        l_, t_, r_, b_ = [min(max(v, lo), hi) for v, lo, hi in
-                          zip(rect, (vx, vy, vx, vy), (vx + vw, vy + vh, vx + vw, vy + vh))]
-        gd = ''.join('<a:gd name="%s" fmla="*/ %s %d %d"/>' % (n, dim, round((v - o) * S), d)
-                     for n, dim, v, o, d in (("txL", "w", l_, vx, W), ("txT", "h", t_, vy, H),
-                                             ("txR", "w", r_, vx, W), ("txB", "h", b_, vy, H)))
+        gd = "".join('<a:gd name="%s" fmla="*/ %s %d %d"/>' % (n, dim, round(v), round(full))
+                     for n, dim, v, full in (("txL", "w", rect[0], size_emu[0]), ("txT", "h", rect[1], size_emu[1]),
+                                             ("txR", "w", rect[2], size_emu[0]), ("txB", "h", rect[3], size_emu[1])))
         rect_xml = '<a:rect l="txL" t="txT" r="txR" b="txB"/>'
     return ('<a:custGeom><a:avLst/><a:gdLst>%s</a:gdLst><a:ahLst/><a:cxnLst/>%s<a:pathLst>%s</a:pathLst>'
             '</a:custGeom>' % (gd, rect_xml, "".join(paths)))
+
+
+def _flips_agree(eg, blk: str) -> bool:
+    """True when the PPTX shape is flipped exactly where Impress mirrors it: LibreOffice writes a mirrored
+    shape as its unmirrored geometry plus flipH/flipV, so an unmirrored outline (and text area) from
+    the ODP is then mirrored the same way."""
+    xf = re.search(r"<a:xfrm\b[^>]*>", blk)
+    fh = bool(xf and re.search(r'\bflipH="(1|true)"', xf.group(0)))
+    fv = bool(xf and re.search(r'\bflipV="(1|true)"', xf.group(0)))
+    return (fh == (ga(eg, "draw", "mirror-horizontal") == "true")
+            and fv == (ga(eg, "draw", "mirror-vertical") == "true"))
+
+
+_CG_PATH = re.compile(r"<a:path\b([^>]*?)(?:/>|>(.*?)</a:path>)", re.S)
+_CG_STEP = re.compile(r"<a:(moveTo|lnTo|cubicBezTo|quadBezTo)>((?:<a:pt [^>]*/>)+)</a:\1>|<a:close/>")
+_CG_PT = re.compile(r'<a:pt x="(-?\d+)" y="(-?\d+)"/>')
+
+
+def _custgeom_paths(geo: str, W: float, H: float):
+    """[(attrs, w, h, [(step, [(x, y) ...]) ...])] of a custGeom whose paths are plain numbers
+    (moves, lines, curves, closes), or None for anything else (arcs, guides, connection sites)."""
+    if re.search(r"<a:cxn\b|<a:arcTo\b", geo):
+        return None
+    out = []
+    for m in _CG_PATH.finditer(geo):
+        at, body = m.group(1), m.group(2) or ""
+        wm, hm = re.search(r'\bw="(\d+)"', at), re.search(r'\bh="(\d+)"', at)
+        pw, ph = (float(wm.group(1)) if wm else W), (float(hm.group(1)) if hm else H)
+        steps, pos = [], 0
+        for sm in _CG_STEP.finditer(body):
+            if body[pos:sm.start()].strip():
+                return None
+            pos = sm.end()
+            if sm.group(1):
+                steps.append((sm.group(1), [(int(x), int(y)) for x, y in _CG_PT.findall(sm.group(2))]))
+            else:
+                steps.append(("close", []))
+        if body[pos:].strip() or pw <= 0 or ph <= 0:
+            return None
+        out.append((at, pw, ph, steps))
+    return out or None
+
+
+def _custgeom_polys(paths, W: float, H: float, fh=False, fv=False):
+    """The paths as polylines in EMU from the shape's top-left corner, mirrored when asked."""
+    polys = []
+    for _at, pw, ph, steps in paths:
+        def tr(p):
+            x, y = (pw - p[0] if fh else p[0]), (ph - p[1] if fv else p[1])
+            return x * W / pw, y * H / ph
+        poly, cur, start = [], None, None
+        for st, pts in steps:
+            if st == "moveTo":
+                if len(poly) > 1:
+                    polys.append(poly)
+                cur = start = tr(pts[0])
+                poly = [cur]
+            elif st == "lnTo" and cur is not None:
+                cur = tr(pts[0])
+                poly.append(cur)
+            elif st == "cubicBezTo" and cur is not None and len(pts) == 3:
+                p3 = tr(pts[2])
+                poly.extend(_flat_cubic(cur, tr(pts[0]), tr(pts[1]), p3))
+                cur = p3
+            elif st == "quadBezTo" and cur is not None and len(pts) == 2:
+                c, p3 = tr(pts[0]), tr(pts[1])
+                poly.extend(_flat_cubic(cur, (cur[0] + 2 * (c[0] - cur[0]) / 3.0, cur[1] + 2 * (c[1] - cur[1]) / 3.0),
+                                        (p3[0] + 2 * (c[0] - p3[0]) / 3.0, p3[1] + 2 * (c[1] - p3[1]) / 3.0), p3))
+                cur = p3
+            elif st == "close" and start is not None:
+                poly.append(start)
+                cur = start
+        if len(poly) > 1:
+            polys.append(poly)
+    return polys
+
+
+def fix_mirrored_shapes(pkg: Package, pairs_by_slide, rep: Report):
+    """A mirrored Impress shape is a shape plus 'mirrored left-right/up-down'; PowerPoint has the same
+    (flipH/flipV), and newer LibreOffice writes it that way.  LibreOffice 6.4 writes some shapes
+    (arrows, triangles, chevrons ...) as a drawing that is already mirrored, without the flip: the
+    outline looks right, but the text area becomes the whole box (LibreOffice then shrinks the shape
+    to its text, and so would PowerPoint once the text is edited) and text that Impress turns upside
+    down stays upright.  Such shapes get their unmirrored drawing back plus the flip - only where the
+    drawing is proven to be Impress's outline (within 0.05 mm) mirrored or, if the mirror was lost
+    altogether, unmirrored."""
+    done = 0
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if p["tag"] != "sp" or o["el"].tag != q("draw", "custom-shape"):
+                continue
+            eg = o["el"].find(q("draw", "enhanced-geometry"))
+            g = o.get("geom")
+            if eg is None or not g or g[2] <= 0 or g[3] <= 0:
+                continue
+            mh, mv = ga(eg, "draw", "mirror-horizontal") == "true", ga(eg, "draw", "mirror-vertical") == "true"
+            if not (mh or mv):
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            xf = re.search(r"<a:xfrm\b[^>]*>", blk)
+            if not xf or re.search(r'\bflip[HV]="', xf.group(0)) or _flips_agree(eg, blk):
+                continue                          # flipped already (right or not: left as written)
+            mc = re.search(r"<a:custGeom>.*?</a:custGeom>", blk, re.S)
+            if not mc:
+                continue
+            geo = mc.group(0)
+            rm = re.search(r"<a:rect\b[^>]*/>", geo)
+            if rm:
+                ra = dict(re.findall(r'\s([ltrb])="([^"]*)"', rm.group(0)))
+                if ra.get("l") not in ("l", "0") or ra.get("t") not in ("t", "0") \
+                        or ra.get("r") not in ("r", "w") or ra.get("b") not in ("b", "h"):
+                    continue                      # a text area of its own: would need mirroring as well
+            W, H = float(g[2]), float(g[3])
+            try:
+                paths = _custgeom_paths(geo, W, H)
+                A = odp_outline_polys(eg, (W, H)) if paths else None
+                if not A:
+                    continue
+                if not outlines_differ(A, _custgeom_polys(paths, W, H, mh, mv)):
+                    unmirror = True               # the drawing is Impress's outline, mirrored
+                elif not outlines_differ(A, _custgeom_polys(paths, W, H)):
+                    unmirror = False              # the mirror was lost: the drawing is unmirrored
+                else:
+                    continue
+            except Exception:                     # a formula this writer cannot follow: keep it as written
+                continue
+            if unmirror:
+                pi = iter(paths)
+
+                def path_sub(m, pi=pi):
+                    at, pw, ph, steps = next(pi)
+                    body = []
+                    for st, pts in steps:
+                        if st == "close":
+                            body.append("<a:close/>")
+                        else:
+                            body.append("<a:%s>%s</a:%s>" % (st, "".join(
+                                '<a:pt x="%d" y="%d"/>' % ((pw - x) if mh else x, (ph - y) if mv else y)
+                                for x, y in pts), st))
+                    return "<a:path%s>%s</a:path>" % (at.rstrip("/"), "".join(body))
+                geo = _CG_PATH.sub(path_sub, geo)
+            tag = xf.group(0)
+            for a, on in (("flipH", mh), ("flipV", mv)):
+                if on:
+                    tag = _set_attr(tag, a, "1")
+            blk = blk[:xf.start()] + tag + blk[xf.end():mc.start()] + geo + blk[mc.end():]
+            pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+            done += 1
+    if done:
+        rep.add("ok", "Shapes", "%d mirrored shape(s) written as mirrored PowerPoint shapes (LibreOffice wrote a "
+                "mirrored drawing instead, which moves their text and keeps upside-down text upright)" % done)
 
 
 def fix_shape_geometry(pkg: Package, pairs_by_slide, rep: Report):
@@ -3613,9 +4538,7 @@ def fix_shape_geometry(pkg: Package, pairs_by_slide, rep: Report):
             kind = ga(eg, "draw", "type", "")
             if kind in OUTLINE_SHAPES:
                 g = o["geom"]
-                if not g or not g[2] or not g[3] or abs(g[2] / g[3] - 1.0) < 0.005 \
-                        or ga(eg, "draw", "mirror-horizontal") == "true" \
-                        or ga(eg, "draw", "mirror-vertical") == "true":
+                if not g or not g[2] or not g[3] or abs(g[2] / g[3] - 1.0) < 0.005:
                     continue                      # square shapes: LibreOffice's preset is already right
                 geo = odp_shape_outline(eg, (g[2], g[3]))
                 s = pkg.text(p["part"])
@@ -3623,6 +4546,8 @@ def fix_shape_geometry(pkg: Package, pairs_by_slide, rep: Report):
                 if not geo or not span:
                     continue
                 blk = s[span[0]:span[1]]
+                if not _flips_agree(eg, blk):
+                    continue
                 mc = re.search(r"<a:prstGeom\b[^>]*?(?:/>|>.*?</a:prstGeom>)|<a:custGeom>.*?</a:custGeom>",
                                blk, re.S)
                 if not mc:
@@ -3634,9 +4559,7 @@ def fix_shape_geometry(pkg: Package, pairs_by_slide, rep: Report):
             if kind not in PRESET_FROM_ODF and kind not in STRETCH_SHAPES:
                 continue
             vb = (ga(eg, "svg", "viewBox", "") or "").split()
-            if vb != ["0", "0", "21600", "21600"] or not ga(eg, "draw", "enhanced-path") \
-                    or ga(eg, "draw", "mirror-horizontal") == "true" \
-                    or ga(eg, "draw", "mirror-vertical") == "true":
+            if vb != ["0", "0", "21600", "21600"] or not ga(eg, "draw", "enhanced-path"):
                 continue
             default = PRESET_FROM_ODF[kind][1] if kind in PRESET_FROM_ODF else STRETCH_SHAPES[kind]
             mods = (ga(eg, "draw", "modifiers", "") or "").split()
@@ -3649,6 +4572,8 @@ def fix_shape_geometry(pkg: Package, pairs_by_slide, rep: Report):
             if not span:
                 continue
             blk = s[span[0]:span[1]]
+            if not _flips_agree(eg, blk):
+                continue
             if kind in PRESET_FROM_ODF:
                 mc = re.search(r"<a:custGeom>.*?</a:custGeom>", blk, re.S)
                 if not mc:
@@ -3670,6 +4595,1208 @@ def fix_shape_geometry(pkg: Package, pairs_by_slide, rep: Report):
         rep.add("ok", "Shapes", "%d stretched shape(s) (rounded rectangles, octagons, crosses, rings, frames, "
                 "arcs, callouts ...) redrawn exactly as Impress draws them (LibreOffice writes them distorted)"
                 % fixed)
+
+
+def lo_presets_file(cmd):
+    """LibreOffice's own definitions of PowerPoint's preset shapes (its PPTX reader takes a shape's
+    text rectangle from there - they follow the Office Open XML standard), or None."""
+    name = "oox-drawingml-cs-presets"
+    cands = []
+    try:
+        exe = os.path.realpath(shutil.which(cmd[0]) or cmd[0]) if cmd else ""
+        if exe:
+            prog = os.path.dirname(exe)
+            cands += [os.path.join(prog, "..", "share", "filter", name),
+                      os.path.join(prog, "..", "Resources", "filter", name)]
+    except Exception:
+        pass
+    cands += ["/usr/lib/libreoffice/share/filter/" + name, "/usr/lib64/libreoffice/share/filter/" + name]
+    cands += sorted(glob.glob("/opt/libreoffice*/share/filter/" + name), reverse=True)
+    for c in cands:
+        if os.path.isfile(c):
+            return os.path.normpath(c)
+    return None
+
+
+def load_presets(path: str):
+    """{preset: {...}} from LibreOffice's presets file: adjustment names and defaults, formulas, text
+    frame, path coordinates, segments and sub-path coordinate sizes."""
+    props, out, name, prop = {}, {}, None, None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            m = re.match(r"/\* (\S+) \*/$", line)
+            if m:
+                name, prop = m.group(1), None
+                props[name] = {}
+            elif name is not None:
+                if prop is None:
+                    prop = line.strip()
+                else:
+                    props[name][prop] = line
+                    prop = None
+    num = r"\((?:long|double|short)\) (-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
+    par = re.compile(r"Value = \(any\) \{ " + num + r" \}, Type = \(short\) (\d+)")
+    for name, d in props.items():
+        vb = re.findall(r"(Width|Height) = \(long\) (-?\d+)", d.get("ViewBox", ""))
+        if any(v != "0" for _k, v in vb):
+            continue                             # drawn in a coordinate box of its own: not handled
+        adj = re.findall(r"Value = \(any\) \{ " + num + r" \}, State = [^,]*, Name = \"([^\"]*)\"",
+                         d.get("AdjustmentValues", ""))
+        pth = d.get("Path", "")
+        chunks = {}
+        marks = [(mm.start(), mm.group(1)) for mm in re.finditer(r'Name = "(\w+)"', pth)]
+        for k, (pos, nm) in enumerate(marks):
+            chunks[nm] = pth[pos:marks[k + 1][0] if k + 1 < len(marks) else len(pth)]
+        frame = [(float(v), int(t)) for v, t in par.findall(chunks.get("TextFrames", ""))[:4]]
+        glue = [(float(v), int(t)) for v, t in par.findall(chunks.get("GluePoints", ""))]
+        coords = [(float(v), int(t)) for v, t in par.findall(chunks.get("Coordinates", ""))]
+        segs = [(int(c), int(n)) for c, n in
+                re.findall(r"Command = \(short\) (\d+), Count = \(short\) (\d+)", chunks.get("Segments", ""))]
+        sub = [(int(w), int(h)) for w, h in
+               re.findall(r"Width = \(long\) (\d+), Height = \(long\) (\d+)", chunks.get("SubViewSize", ""))]
+        out[name] = {"adj": [n for _v, n in adj], "def": [float(v) for v, _n in adj],
+                     "eqs": [re.sub(r"\?(\d+)", r"?f\1", e) for e in re.findall(r'"([^"]*)"', d.get("Equations", ""))],
+                     "frame": frame if len(frame) == 4 else None,
+                     "glue": list(zip(glue[0::2], glue[1::2])),
+                     "coords": list(zip(coords[0::2], coords[1::2])), "segs": segs, "sub": sub}
+    return out
+
+
+def _preset_eval(d, av: dict, size_emu):
+    """Evaluator for one preset at one size (LibreOffice evaluates in 1/100 mm)."""
+    W, H = size_emu[0] / 360.0, size_emu[1] / 360.0
+    consts = {k: 0.0 for k in _EG_CONSTS}
+    consts.update({"pi": math.pi, "logwidth": W, "logheight": H, "hasstroke": 1.0, "hasfill": 1.0})
+    return EnhancedGeometry(d["eqs"], [av.get(n, v) for n, v in zip(d["adj"], d["def"])], consts), W, H
+
+
+def _preset_param(eg, v, t):
+    if t == 0:
+        return v
+    if t == 1:
+        return eg.F(int(v))
+    if t == 2:
+        return eg.M(int(v))
+    raise ValueError("unsupported preset parameter")
+
+
+def preset_text_rect(presets, prst: str, av: dict, size_emu):
+    """(left, top, right, bottom) in EMU of the text rectangle of a preset shape, or None."""
+    d = presets.get(prst)
+    if not d or not d["frame"]:
+        return None
+    eg, _W, _H = _preset_eval(d, av, size_emu)
+    l_, t_, r_, b_ = [_preset_param(eg, v, t) * 360.0 for v, t in d["frame"]]
+    return (min(l_, r_), min(t_, b_), max(l_, r_), max(t_, b_))
+
+
+def _flat_cubic(p0, c1, c2, p3, n=None):
+    """Points along a cubic Bezier curve (without its start), about every 0.5 mm (in EMU)."""
+    if n is None:
+        ln = math.hypot(c1[0] - p0[0], c1[1] - p0[1]) + math.hypot(c2[0] - c1[0], c2[1] - c1[1]) \
+            + math.hypot(p3[0] - c2[0], p3[1] - c2[1])
+        n = max(8, min(2000, int(ln / 18000.0) + 1))
+    out = []
+    for k in range(1, n + 1):
+        t = k / float(n)
+        u = 1.0 - t
+        out.append((u * u * u * p0[0] + 3 * u * u * t * c1[0] + 3 * u * t * t * c2[0] + t * t * t * p3[0],
+                    u * u * u * p0[1] + 3 * u * u * t * c1[1] + 3 * u * t * t * c2[1] + t * t * t * p3[1]))
+    return out
+
+
+def preset_outline(presets, prst: str, av: dict, size_emu):
+    """The visible outlines of a preset shape as PowerPoint and LibreOffice draw it: a list of
+    polylines in EMU from the shape's top-left corner, or None for a preset this cannot follow."""
+    d = presets.get(prst)
+    if not d or not d["segs"]:
+        return None
+    eg, W, H = _preset_eval(d, av, size_emu)
+    coords, sub = d["coords"], d["sub"]
+    state = {"ci": 0, "si": 0}
+
+    def scale():
+        sw, sh = sub[state["si"]] if state["si"] < len(sub) else (0, 0)
+        return (W / sw if sw else 1.0), (H / sh if sh else 1.0)
+
+    def raw():
+        if state["ci"] >= len(coords):
+            raise ValueError("short preset path")
+        (vx, tx), (vy, ty) = coords[state["ci"]]
+        state["ci"] += 1
+        return _preset_param(eg, vx, tx), _preset_param(eg, vy, ty)
+
+    def pt():                                     # in EMU
+        x, y = raw()
+        fx, fy = scale()
+        return x * fx * 360.0, y * fy * 360.0
+    polys, poly, cur, start = [], [], None, None
+    flags = {"fill": True, "stroke": True}
+
+    def finish():
+        if len(poly) > 1 and (flags["fill"] or flags["stroke"]):
+            polys.append(list(poly))
+        del poly[:]
+    for cmd, cnt in d["segs"]:
+        if cmd == 1:                              # move to
+            for _k in range(max(cnt, 1)):
+                finish()
+                cur = start = pt()
+                poly.append(cur)
+        elif cmd == 2:                            # line to
+            for _k in range(cnt):
+                cur = pt()
+                poly.append(cur)
+        elif cmd in (3, 16):                      # cubic / quadratic curve to
+            for _k in range(cnt):
+                if cmd == 3:
+                    c1, c2, p3 = pt(), pt(), pt()
+                else:
+                    q1, p3 = pt(), pt()
+                    c1 = (cur[0] + 2.0 / 3 * (q1[0] - cur[0]), cur[1] + 2.0 / 3 * (q1[1] - cur[1]))
+                    c2 = (p3[0] + 2.0 / 3 * (q1[0] - p3[0]), p3[1] + 2.0 / 3 * (q1[1] - p3[1]))
+                poly.extend(_flat_cubic(cur, c1, c2, p3))
+                cur = p3
+        elif cmd == 17:                           # arc: radii, then start angle and swing in degrees
+            for _k in range(cnt):
+                wr, hr = raw()
+                st, sw = raw()
+                fx, fy = scale()
+                wr, hr = abs(wr * fx) * 360.0, abs(hr * fy) * 360.0
+                if wr < 1e-6 or hr < 1e-6 or cur is None:
+                    continue
+                t0 = math.atan2(wr * math.sin(math.radians(st)), hr * math.cos(math.radians(st)))
+                if abs(sw) >= 360:
+                    t1 = t0 + math.radians(sw)
+                else:                             # the angles are measured on the stretched ellipse
+                    t1 = math.atan2(wr * math.sin(math.radians(st + sw)), hr * math.cos(math.radians(st + sw)))
+                    while sw > 0 and t1 < t0:
+                        t1 += 2 * math.pi
+                    while sw < 0 and t1 > t0:
+                        t1 -= 2 * math.pi
+                cx, cy = cur[0] - wr * math.cos(t0), cur[1] - hr * math.sin(t0)
+                n = max(2, int(abs(t1 - t0) / math.radians(1)) + 1)
+                for k in range(1, n + 1):
+                    t = t0 + (t1 - t0) * k / n
+                    poly.append((cx + wr * math.cos(t), cy + hr * math.sin(t)))
+                cur = poly[-1]
+        elif cmd == 4:                            # close
+            if start is not None:
+                poly.append(start)
+                cur = start
+        elif cmd == 5:                            # end of one path
+            finish()
+            flags["fill"], flags["stroke"] = True, True
+            state["si"] += 1
+        elif cmd == 6:
+            flags["fill"] = False
+        elif cmd == 7:
+            flags["stroke"] = False
+        elif cmd in (18, 19, 20, 21):             # shading
+            pass
+        else:
+            raise ValueError("unsupported preset path command %d" % cmd)
+    finish()
+    return polys
+
+
+def odp_outline_polys(eg_el, size_emu):
+    """The visible outlines Impress draws for an ODP custom shape, as polylines in EMU from the
+    shape's top-left corner (as if not mirrored), or None."""
+    if not ga(eg_el, "draw", "enhanced-path"):
+        return None
+    e = _odp_enhanced(eg_el, size_emu)
+    if e is None:
+        return None
+    eg, path, _t, (vx, vy, vw, vh), (xr, yr) = e
+    sx, sy = size_emu[0] / vw / xr, size_emu[1] / vh / yr
+
+    def tr(p):
+        return (p[0] - vx) * sx, (p[1] - vy) * sy
+    polys = []
+    for fill, stroke, segs in enhanced_outline(path, eg):
+        if not fill and not stroke:
+            continue
+        poly, cur, start = [], None, None
+        for sg in segs:
+            if sg[0] == "M":
+                if len(poly) > 1:
+                    polys.append(poly)
+                cur = start = tr(sg[1])
+                poly = [cur]
+            elif sg[0] == "L":
+                cur = tr(sg[1])
+                poly.append(cur)
+            elif sg[0] == "C":
+                p3 = tr(sg[3])
+                poly.extend(_flat_cubic(cur, tr(sg[1]), tr(sg[2]), p3))
+                cur = p3
+            elif start is not None:
+                poly.append(start)
+                cur = start
+        if len(poly) > 1:
+            polys.append(poly)
+    return polys
+
+
+def _outline_apart(A, B, tol):
+    """True when some part of outline A lies farther than tol from every line of outline B."""
+    cell = max(tol * 8.0, 1.0)
+    grid = {}
+    for pl in B:
+        for p, q2 in zip(pl, pl[1:]):
+            for gx in range(int(math.floor((min(p[0], q2[0]) - tol) / cell)),
+                            int(math.floor((max(p[0], q2[0]) + tol) / cell)) + 1):
+                for gy in range(int(math.floor((min(p[1], q2[1]) - tol) / cell)),
+                                int(math.floor((max(p[1], q2[1]) + tol) / cell)) + 1):
+                    grid.setdefault((gx, gy), []).append((p, q2))
+
+    def near(x, y):
+        for p, q2 in grid.get((int(math.floor(x / cell)), int(math.floor(y / cell))), ()):
+            dx, dy = q2[0] - p[0], q2[1] - p[1]
+            ll = dx * dx + dy * dy
+            t = 0.0 if ll <= 0 else max(0.0, min(1.0, ((x - p[0]) * dx + (y - p[1]) * dy) / ll))
+            ex, ey = p[0] + t * dx - x, p[1] + t * dy - y
+            if ex * ex + ey * ey <= tol * tol:
+                return True
+        return False
+    step = tol * 4.0
+    for pl in A:
+        for p, q2 in zip(pl, pl[1:]):
+            n = max(1, int(math.hypot(q2[0] - p[0], q2[1] - p[1]) / step))
+            for k in range(n + 1):
+                if not near(p[0] + (q2[0] - p[0]) * k / n, p[1] + (q2[1] - p[1]) * k / n):
+                    return True
+    return False
+
+
+def outlines_differ(A, B, tol=1800.0):
+    """True when two outlines (polylines in EMU) differ anywhere by more than tol (0.05 mm)."""
+    if not A or not B:
+        return True
+    return _outline_apart(A, B, tol) or _outline_apart(B, A, tol)
+
+
+_PRESETS = {}
+
+
+def lo_presets(soffice_cmd):
+    """LibreOffice's preset definitions (cached); {} when the file cannot be found or read."""
+    path = lo_presets_file(soffice_cmd)
+    if not path:
+        return {}
+    if path not in _PRESETS:
+        try:
+            _PRESETS[path] = load_presets(path)
+        except Exception:
+            _PRESETS[path] = {}
+    return _PRESETS[path]
+
+
+def _preset_adjust(prst_body: str):
+    """{name: value} of a prstGeom's avLst, or None for a formula other than 'val N'."""
+    av = {}
+    for gm in re.finditer(r'<a:gd name="(\w+)" fmla="([^"]*)"\s*/>', prst_body or ""):
+        vm = re.match(r"val (-?\d+)$", gm.group(2))
+        if not vm:
+            return None
+        av[gm.group(1)] = float(vm.group(1))
+    return av
+
+
+def fix_preset_outlines(pkg: Package, pairs_by_slide, rep: Report, soffice_cmd=None):
+    """LibreOffice writes many Impress shapes as the PowerPoint shape of the same name; some of
+    those are drawn differently (a folded corner that keeps its size, a flatter wave, a smile of
+    another curve ...).  Each preset is compared with Impress's own outline at the shape's size;
+    where they differ by more than 0.05 mm anywhere, Impress's exact outline is written instead
+    (still an editable shape with its text, fill and line)."""
+    presets = None
+    done = {}
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if p["tag"] != "sp" or o["el"].tag != q("draw", "custom-shape"):
+                continue
+            eg = o["el"].find(q("draw", "enhanced-geometry"))
+            g = o.get("geom")
+            if eg is None or not g or g[2] <= 0 or g[3] <= 0 or not ga(eg, "draw", "enhanced-path") \
+                    or ga(eg, "draw", "text-path") == "true":
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            if not _flips_agree(eg, blk):
+                continue
+            mp = re.search(r'<a:prstGeom prst="(\w+)"\s*(?:/>|>(.*?)</a:prstGeom>)', blk, re.S)
+            if not mp:
+                continue
+            av = _preset_adjust(mp.group(2))
+            if av is None:
+                continue
+            if presets is None:
+                presets = lo_presets(soffice_cmd)
+            try:
+                B = preset_outline(presets, mp.group(1), av, (g[2], g[3]))
+                A = odp_outline_polys(eg, (g[2], g[3])) if B else None
+                if not A or not outlines_differ(A, B):
+                    continue
+            except Exception:                     # a formula this writer cannot follow: keep the preset
+                continue
+            geo = odp_shape_outline(eg, (g[2], g[3]))
+            if not geo:
+                continue
+            blk = blk[:mp.start()] + geo + blk[mp.end():]
+            pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+            kind = ga(eg, "draw", "type", "") or mp.group(1)
+            done[kind] = done.get(kind, 0) + 1
+    if done:
+        rep.add("ok", "Shapes", "%d shape(s) drawn with Impress's exact outline, because PowerPoint's built-in "
+                "shape of that name looks different: %s" % (sum(done.values()), ", ".join(
+                    "%s%s" % (k, " (%d)" % v if v > 1 else "") for k, v in sorted(done.items()))))
+
+
+_INSET_DEFAULT = {"lIns": 91440, "tIns": 45720, "rIns": 91440, "bIns": 45720}
+
+
+def fix_shape_text_area(pkg: Package, pairs_by_slide, rep: Report, soffice_cmd=None):
+    """Text inside custom shapes (triangles, arrows, stars, callouts ...) is laid out in the shape's
+    text area.  LibreOffice writes outlines whose text area is the whole box, and presets whose
+    text area differs from Impress's: the text then sits elsewhere.  Outlines get Impress's area;
+    presets keep their identity and the difference goes into the text margins."""
+    presets, done, kept = None, 0, 0
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            if p["tag"] != "sp" or o["el"].tag != q("draw", "custom-shape"):
+                continue
+            eg = o["el"].find(q("draw", "enhanced-geometry"))
+            g = o.get("geom")
+            if eg is None or ga(eg, "draw", "text-path") == "true" or not g or g[2] <= 0 or g[3] <= 0:
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            if not re.search(r"<a:t>[^<]", blk):
+                continue                          # no text: nothing is placed in the area
+            area = odp_text_area(eg, (g[2], g[3]))
+            if area is None:
+                continue
+            W, H = float(g[2]), float(g[3])
+            mc = re.search(r"<a:custGeom>.*?</a:custGeom>", blk, re.S)
+            mp = re.search(r'<a:prstGeom prst="(\w+)"\s*(?:/>|>(.*?)</a:prstGeom>)', blk, re.S)
+            if not _flips_agree(eg, blk):
+                continue
+            if mc:
+                geo = mc.group(0)
+                rm = re.search(r"<a:rect\b[^>]*/>", geo)
+                if rm:
+                    ra = dict(re.findall(r'\s([ltrb])="([^"]*)"', rm.group(0)))
+                    if ra.get("l") not in ("l", "0") or ra.get("t") not in ("t", "0") \
+                            or ra.get("r") not in ("r", "w") or ra.get("b") not in ("b", "h"):
+                        continue                  # a text rectangle of its own (already Impress's)
+                if max(abs(area[0]), abs(area[1]), abs(W - area[2]), abs(H - area[3])) < 360:
+                    continue                      # the area is the whole box (within 0.01 mm)
+                if re.search(r'<a:gd name="tx[LTRB]"', geo):
+                    continue
+                gd = "".join('<a:gd name="%s" fmla="*/ %s %d %d"/>' % (n, dim, round(v), round(full))
+                             for n, dim, v, full in (("txL", "w", area[0], W), ("txT", "h", area[1], H),
+                                                     ("txR", "w", area[2], W), ("txB", "h", area[3], H)))
+                rect = '<a:rect l="txL" t="txT" r="txR" b="txB"/>'
+                if "<a:gdLst/>" in geo:
+                    geo = geo.replace("<a:gdLst/>", "<a:gdLst>%s</a:gdLst>" % gd, 1)
+                elif "</a:gdLst>" in geo:
+                    geo = geo.replace("</a:gdLst>", gd + "</a:gdLst>", 1)
+                elif "<a:avLst/>" in geo:
+                    geo = geo.replace("<a:avLst/>", "<a:avLst/><a:gdLst>%s</a:gdLst>" % gd, 1)
+                else:
+                    continue
+                if rm:
+                    geo = re.sub(r"<a:rect\b[^>]*/>", rect, geo, count=1)
+                elif "<a:pathLst" in geo:
+                    geo = geo.replace("<a:pathLst", rect + "<a:pathLst", 1)
+                else:
+                    continue
+                blk = blk[:mc.start()] + geo + blk[mc.end():]
+            elif mp:
+                if presets is None:
+                    presets = lo_presets(soffice_cmd)
+                av = _preset_adjust(mp.group(2))
+                pr = preset_text_rect(presets, mp.group(1), av, (W, H)) if av is not None else None
+                if pr is None:
+                    continue
+                delta = {"lIns": area[0] - pr[0], "tIns": area[1] - pr[1],
+                         "rIns": pr[2] - area[2], "bIns": pr[3] - area[3]}
+                # both areas are worked out unmirrored; a mirrored shape mirrors them, and its margins
+                # follow the text, which stays upright when mirrored left-right and turns upside down
+                # when mirrored up-down (Impress, PowerPoint and LibreOffice alike): the left/right
+                # margins change sides when exactly one mirror applies, top/bottom never do
+                if (ga(eg, "draw", "mirror-horizontal") == "true") != (ga(eg, "draw", "mirror-vertical") == "true"):
+                    delta["lIns"], delta["rIns"] = delta["rIns"], delta["lIns"]
+                if max(abs(v) for v in delta.values()) < 360:
+                    continue                      # the same area (within 0.01 mm)
+                bm = re.search(r"<a:bodyPr\b[^>]*?/?>", blk)
+                if not bm:
+                    continue
+                tag = bm.group(0)
+                new = {}
+                for a, dv in delta.items():
+                    am = re.search(r'\s%s="(-?\d+)"' % a, tag)
+                    new[a] = (int(am.group(1)) if am else _INSET_DEFAULT[a]) + int(round(dv))
+                if min(new.values()) < 0:         # would need a negative margin: Impress's own outline,
+                    geo = None                    # text area included, instead of the preset
+                    if _flips_agree(eg, blk):
+                        geo = odp_shape_outline(eg, (W, H))
+                    if not geo:
+                        kept += 1
+                        continue
+                    blk = blk[:mp.start()] + geo + blk[mp.end():]
+                else:
+                    for a, v in new.items():
+                        tag = _set_attr(tag, a, str(v))
+                    blk = blk[:bm.start()] + tag + blk[bm.end():]
+            else:
+                continue
+            pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+            done += 1
+    if done:
+        rep.add("ok", "Shapes", "the text inside %d shape(s) (triangles, arrows, stars, callouts ...) is placed "
+                "in the same area of the shape as in Impress (LibreOffice moves it)" % done)
+    if kept:
+        rep.add("info", "Shapes", "the text area of %d shape(s) is larger in Impress than PowerPoint allows "
+                "for that shape; their text may sit slightly differently" % kept)
+
+
+# --- connectors and arrowheads -----------------------------------------------------
+# PowerPoint's connection points of its built-in shapes, in its own order, for the shapes whose points
+# follow one of two patterns (derived from the shape definitions of the Office Open XML standard, as
+# LibreOffice 26.8 lists them): the middle of each side (top, left, bottom, right) ...
+CXN_RECT4 = {"bracePair", "bracketPair", "diamond", "flowChartAlternateProcess", "flowChartDecision",
+             "flowChartDelay", "flowChartDisplay", "flowChartInternalStorage", "flowChartMagneticTape",
+             "flowChartOffpageConnector", "flowChartPredefinedProcess", "flowChartPreparation",
+             "flowChartProcess", "flowChartPunchedCard", "flowChartSort", "flowChartTerminator",
+             "foldedCorner", "frame", "leftRightArrowCallout", "plaque", "plus", "quadArrow",
+             "quadArrowCallout", "rect", "round1Rect", "roundRect", "star24", "star32", "star4", "sun",
+             "upDownArrowCallout"}
+# ... or eight points around an ellipse (top, then counter-clockwise every 45 degrees).
+CXN_ELLIPSE8 = {"donut", "ellipse", "flowChartConnector", "flowChartOr", "flowChartSummingJunction",
+                "noSmoking", "smileyFace"}
+
+
+def _dml_guides(gd_xml: str, w: float, h: float):
+    """{name: value} of a DrawingML guide list for a w x h box (EMU); ValueError on anything unknown."""
+    ss = min(w, h)
+    v = {"w": w, "h": h, "l": 0.0, "t": 0.0, "r": w, "b": h, "hc": w / 2.0, "vc": h / 2.0, "ss": ss,
+         "ls": max(w, h), "cd2": 10800000.0, "cd4": 5400000.0, "cd8": 2700000.0, "3cd4": 16200000.0,
+         "3cd8": 8100000.0, "5cd8": 13500000.0, "7cd8": 18900000.0}
+    for n in (2, 3, 4, 5, 6, 8, 10, 12, 16, 32):
+        v["wd%d" % n], v["hd%d" % n], v["ssd%d" % n] = w / n, h / n, ss / n
+    v["wd3"], v["hd3"] = w / 3.0, h / 3.0
+
+    def val(t):
+        return v[t] if t in v else float(t)
+    rad = math.pi / 10800000.0
+    for name, f in re.findall(r'<a:gd name="([^"]+)" fmla="([^"]*)"', gd_xml or ""):
+        p = f.split()
+        if not p:
+            raise ValueError("empty formula")
+        op, a = p[0], [val(x) for x in p[1:]]
+        if op == "val":
+            r = a[0]
+        elif op == "*/":
+            r = a[0] * a[1] / a[2]
+        elif op == "+-":
+            r = a[0] + a[1] - a[2]
+        elif op == "+/":
+            r = (a[0] + a[1]) / a[2]
+        elif op == "?:":
+            r = a[1] if a[0] > 0 else a[2]
+        elif op == "abs":
+            r = abs(a[0])
+        elif op == "at2":
+            r = math.atan2(a[1], a[0]) / rad
+        elif op == "cat2":
+            r = a[0] * math.cos(math.atan2(a[2], a[1]))
+        elif op == "sat2":
+            r = a[0] * math.sin(math.atan2(a[2], a[1]))
+        elif op == "cos":
+            r = a[0] * math.cos(a[1] * rad)
+        elif op == "sin":
+            r = a[0] * math.sin(a[1] * rad)
+        elif op == "tan":
+            r = a[0] * math.tan(a[1] * rad)
+        elif op == "max":
+            r = max(a[0], a[1])
+        elif op == "min":
+            r = min(a[0], a[1])
+        elif op == "mod":
+            r = math.sqrt(a[0] ** 2 + a[1] ** 2 + a[2] ** 2)
+        elif op == "pin":
+            r = a[0] if a[1] < a[0] else a[2] if a[1] > a[2] else a[1]
+        elif op == "sqrt":
+            r = math.sqrt(a[0])
+        else:
+            raise ValueError("unknown formula " + op)
+        v[name] = r
+    return v
+
+
+def _connection_sites(blk: str, presets, w: float, h: float):
+    """PowerPoint's connection points of one shape as [(x, y)] in EMU from its unrotated top-left
+    corner, in PowerPoint's order; [] for an outline without any; None when they are not known."""
+    mp = re.search(r'<a:prstGeom prst="(\w+)"\s*(?:/>|>(.*?)</a:prstGeom>)', blk, re.S)
+    if mp:
+        prst, d = mp.group(1), presets.get(mp.group(1))
+        av = _preset_adjust(mp.group(2))
+        if prst in CXN_RECT4:
+            return [(w / 2.0, 0.0), (0.0, h / 2.0), (w / 2.0, h), (w, h / 2.0)]
+        if prst in CXN_ELLIPSE8:                     # (24.2's list puts the ellipse's lowest point wrong)
+            c = math.cos(math.pi / 4.0)
+            il, ir, it, ib = w / 2.0 * (1 - c), w / 2.0 * (1 + c), h / 2.0 * (1 - c), h / 2.0 * (1 + c)
+            return [(w / 2.0, 0.0), (il, it), (0.0, h / 2.0), (il, ib), (w / 2.0, h), (ir, ib),
+                    (w, h / 2.0), (ir, it)]
+        if d and d.get("glue") and av is not None:  # LibreOffice 24.2 lists 11 shapes, 26.8 all of them
+            eg, _W, _H = _preset_eval(d, av, (w, h))
+            return [(_preset_param(eg, vx, tx) * 360.0, _preset_param(eg, vy, ty) * 360.0)
+                    for (vx, tx), (vy, ty) in d["glue"]]
+        return None
+    mc = re.search(r"<a:custGeom>(.*?)</a:custGeom>", blk, re.S)
+    if not mc:
+        return None
+    cl = re.search(r"<a:cxnLst\s*/>|<a:cxnLst>(.*?)</a:cxnLst>", mc.group(1), re.S)
+    if not cl or not cl.group(1):
+        return []
+    gd = re.search(r"<a:gdLst>(.*?)</a:gdLst>", mc.group(1), re.S)
+    v = _dml_guides(gd.group(1) if gd else "", w, h)
+    out = []
+    for x, y in re.findall(r'<a:pos x="([^"]+)" y="([^"]+)"\s*/>', cl.group(1)):
+        out.append((v[x] if x in v else float(x), v[y] if y in v else float(y)))
+    return out
+
+
+def _xfrm_attrs(blk: str):
+    """(x, y, cx, cy, rot_deg, flipH, flipV) of the first a:xfrm in a shape block, or None."""
+    m = re.search(r'<a:xfrm\b([^>]*)>\s*<a:off x="(-?\d+)" y="(-?\d+)"\s*/>\s*<a:ext cx="(\d+)" cy="(\d+)"\s*/>', blk)
+    if not m:
+        return None
+    at = m.group(1)
+    rot = re.search(r'\brot="(-?\d+)"', at)
+    return (float(m.group(2)), float(m.group(3)), float(m.group(4)), float(m.group(5)),
+            int(rot.group(1)) / 60000.0 if rot else 0.0, bool(re.search(r'\bflipH="(1|true)"', at)),
+            bool(re.search(r'\bflipV="(1|true)"', at)))
+
+
+def _to_slide(xf, px: float, py: float):
+    """A point of a shape's own box (EMU from its top-left corner) on the slide: flipped, then turned
+    about the centre, as PowerPoint draws it."""
+    x, y, w, h, rot, fh, fv = xf
+    if fh:
+        px = w - px
+    if fv:
+        py = h - py
+    a = math.radians(rot)
+    dx, dy = px - w / 2.0, py - h / 2.0
+    return (x + w / 2.0 + dx * math.cos(a) - dy * math.sin(a), y + h / 2.0 + dx * math.sin(a) + dy * math.cos(a))
+
+
+def _from_slide(xf, sx: float, sy: float):
+    x, y, w, h, rot, fh, fv = xf
+    a = -math.radians(rot)
+    dx, dy = sx - x - w / 2.0, sy - y - h / 2.0
+    px, py = w / 2.0 + dx * math.cos(a) - dy * math.sin(a), h / 2.0 + dx * math.sin(a) + dy * math.cos(a)
+    return (w - px if fh else px), (h - py if fv else py)
+
+
+def _top_level_blocks(s: str):
+    """{id: (tag, start, end)} of shapes that lie directly on the slide (not inside a group)."""
+    out, twice = {}, set()
+    tree = re.search(r"<p:spTree>", s)
+    if not tree:
+        return out
+    pos, depth, open_ = tree.end(), 0, None
+    for m in re.finditer(r"<(/?)p:(sp|pic|cxnSp|grpSp|graphicFrame)\b[^>]*?(/?)>", s[pos:]):
+        st = pos + m.start()
+        if m.group(1):
+            depth -= 1
+            if depth == 0 and open_:
+                tag, start = open_
+                cm = re.search(r'<p:cNvPr\s+id="(\d+)"', s[start:st])
+                if cm:
+                    k = int(cm.group(1))
+                    if k in out:                     # e.g. both halves of an mc:AlternateContent
+                        twice.add(k)
+                    out[k] = (tag, start, pos + m.end())
+            continue
+        if m.group(3):
+            continue
+        if depth == 0:
+            open_ = (m.group(2), st)
+        depth += 1
+    for k in twice:
+        del out[k]
+    return out
+
+
+def _svg_path_segments(d: str):
+    """[(op, points)] of an SVG path with absolute coordinates: ('M', [p]), ('L', [p]) or ('C', [c1, c2, p]);
+    ValueError for arcs."""
+    toks = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d or "")
+    nargs = {"M": 2, "L": 2, "T": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4}
+    out, cmd, i = [], None, 0
+    x = y = sx = sy = 0.0
+    last_c = None
+    while i < len(toks):
+        t = toks[i]
+        if t.isalpha():
+            cmd, i = t, i + 1
+            if cmd in "Zz":
+                out.append(("L", [(sx, sy)]))
+                x, y, last_c = sx, sy, None
+            elif cmd in "Aa":
+                raise ValueError("arc in path")
+            continue
+        if cmd is None or cmd in "Zz":
+            raise ValueError("bad path")
+        up, rel = cmd.upper(), cmd.islower()
+        n = nargs[up]
+        if i + n > len(toks):
+            break
+        a = [float(v) for v in toks[i:i + n]]
+        i += n
+        if up == "H":
+            a = [a[0] + (x if rel else 0.0), y]
+        elif up == "V":
+            a = [x, a[0] + (y if rel else 0.0)]
+        elif rel:
+            a = [v + (x if k % 2 == 0 else y) for k, v in enumerate(a)]
+        pts = [(a[k], a[k + 1]) for k in range(0, len(a), 2)]
+        if up in ("S", "T"):                          # smooth: mirror the previous control point
+            c0 = (2 * x - last_c[0], 2 * y - last_c[1]) if last_c else (x, y)
+            pts = [c0] + pts
+            up = "C" if up == "S" else "Q"
+        if up == "Q":                                 # quadratic -> cubic
+            q, e = pts
+            pts = [(x + 2.0 / 3 * (q[0] - x), y + 2.0 / 3 * (q[1] - y)),
+                   (e[0] + 2.0 / 3 * (q[0] - e[0]), e[1] + 2.0 / 3 * (q[1] - e[1])), e]
+            up = "C"
+        if up == "M":
+            out.append(("M", [pts[0]]))
+            sx, sy = pts[0]
+            cmd = "l" if rel else "L"
+        elif up == "C":
+            out.append(("C", pts))
+        else:
+            out.append(("L", [pts[0]]))
+        last_c = pts[-2] if up == "C" else None
+        x, y = pts[-1]
+    return out
+
+
+def _segments_polyline(segs):
+    """The points along a path's segments (curves about every 0.5 mm)."""
+    pl = []
+    for op, pts in segs:
+        if op == "C" and pl:
+            pl.extend(_flat_cubic(pl[-1], pts[0], pts[1], pts[2]))
+        else:
+            pl.append(pts[-1])
+    return pl
+
+
+def _route_geometry(segs):
+    """(xfrm, custGeom) XML drawing a connector exactly along segs (slide EMU)."""
+    allp = [p for _op, pts in segs for p in pts]
+    x0, y0 = min(p[0] for p in allp), min(p[1] for p in allp)
+    w = max(1, int(round(max(p[0] for p in allp) - x0)))
+    h = max(1, int(round(max(p[1] for p in allp) - y0)))
+
+    def pt(p):
+        return '<a:pt x="%d" y="%d"/>' % (round(p[0] - x0), round(p[1] - y0))
+    body = []
+    for op, pts in segs:
+        if op == "M":
+            body.append("<a:moveTo>%s</a:moveTo>" % pt(pts[0]))
+        elif op == "L":
+            body.append("<a:lnTo>%s</a:lnTo>" % pt(pts[0]))
+        else:
+            body.append("<a:cubicBezTo>%s</a:cubicBezTo>" % "".join(pt(p) for p in pts))
+    xfrm = '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>' % (round(x0), round(y0), w, h)
+    geo = ('<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l="l" t="t" r="r" b="b"/>'
+           '<a:pathLst><a:path w="%d" h="%d" fill="none">%s</a:path></a:pathLst></a:custGeom>' % (w, h, "".join(body)))
+    return xfrm, geo
+
+
+def _bent_connector(segs):
+    """(xfrm, prstGeom) XML of PowerPoint's elbow connector (bentConnector2-5) or straight connector that
+    runs exactly along a route of horizontal and vertical segments (slide EMU), or None."""
+    if any(op != "L" for op, _ in segs[1:]):
+        return None
+    pts = [segs[0][1][0]] + [p[0] for _op, p in segs[1:]]
+    clean = [pts[0]]
+    for pt in pts[1:]:                                  # drop zero-length steps, merge straight runs
+        if math.hypot(pt[0] - clean[-1][0], pt[1] - clean[-1][1]) < 360:
+            continue
+        if len(clean) >= 2:
+            a, b = clean[-2], clean[-1]
+            if abs((b[0] - a[0]) * (pt[1] - b[1]) - (b[1] - a[1]) * (pt[0] - b[0])) < 360 * math.hypot(pt[0] - a[0], pt[1] - a[1]):
+                clean[-1] = pt
+                continue
+        clean.append(pt)
+    n = len(clean) - 1
+    if n < 1 or n > 5:
+        return None
+    for a, b in zip(clean, clean[1:]):
+        if abs(a[0] - b[0]) > 720 and abs(a[1] - b[1]) > 720:
+            return None                                 # a slanted part: not an elbow connector
+    p0, pn = clean[0], clean[-1]
+    d1 = (clean[1][0] - p0[0], clean[1][1] - p0[1])
+    u = (d1[0] / math.hypot(*d1), d1[1] / math.hypot(*d1))
+    v = (-u[1], u[0])
+    net = (pn[0] - p0[0], pn[1] - p0[1])
+    nu, nv = net[0] * u[0] + net[1] * u[1], net[0] * v[0] + net[1] * v[1]
+    if n == 1:
+        e, f, w, h = u, v, abs(nu), 0.0
+    else:
+        if abs(nu) < 360 or abs(nv) < 360:
+            return None                                 # the ends line up: no box to stretch it in
+        e = u if nu > 0 else (-u[0], -u[1])
+        f = v if nv > 0 else (-v[0], -v[1])
+        w, h = abs(nu), abs(nv)
+
+    def loc(pt):                                        # a route point in the connector's own box
+        dx, dy = pt[0] - p0[0], pt[1] - p0[1]
+        return dx * e[0] + dy * e[1], dx * f[0] + dy * f[1]
+    lp = [loc(pt) for pt in clean]
+    prst = "straightConnector1" if n == 1 else "bentConnector%d" % n
+    adj = []
+    if n >= 3:
+        adj.append(("adj1", lp[1][0] / w))
+    if n >= 4:
+        adj.append(("adj2", lp[2][1] / h))
+    if n == 5:
+        adj.append(("adj3", lp[3][0] / w))
+    flip = e[0] * f[1] - e[1] * f[0] < 0
+    ang = int(round(math.degrees(math.atan2(e[1], e[0])) % 360.0 * 60000)) % 21600000
+    cx, cy = (p0[0] + pn[0]) / 2.0, (p0[1] + pn[1]) / 2.0
+    xfrm = '<a:xfrm%s%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>' % (
+        ' rot="%d"' % ang if ang else "", ' flipV="1"' if flip else "",
+        round(cx - w / 2.0), round(cy - h / 2.0), round(w), round(h))
+    geo = '<a:prstGeom prst="%s"><a:avLst>%s</a:avLst></a:prstGeom>' % (
+        prst, "".join('<a:gd name="%s" fmla="val %d"/>' % (k, round(val * 100000)) for k, val in adj))
+    return xfrm, geo
+
+
+def _impress_route(d: str, start, end):
+    """Impress's connector route from the SVG drawing (1/100 mm, the line shortened under its arrowheads),
+    in EMU from start to end, or None."""
+    segs = [(op, [(p[0] * 360.0, p[1] * 360.0) for p in pts]) for op, pts in _svg_path_segments(d)]
+    if len(segs) < 2 or segs[0][0] != "M" or any(op == "M" for op, _ in segs[1:]):
+        return None
+    first, last = segs[0][1][0], segs[-1][1][-1]
+    if math.hypot(first[0] - start[0], first[1] - start[1]) > 360000 or \
+            math.hypot(last[0] - end[0], last[1] - end[1]) > 360000:
+        return None                                    # not this connector's ends (over 1 cm away)
+    segs[0] = ("M", [start])                           # the full length, as the connector runs
+    segs[-1] = (segs[-1][0], segs[-1][1][:-1] + [end])
+    return segs
+
+
+def _reverse_connector(blk: str, xf, odp_s, odp_e):
+    """The connector block drawn from odp_s to odp_e when LibreOffice wrote it back to front (its
+    arrowheads then point the wrong way in PowerPoint), the route unchanged; None if it cannot."""
+    prst = re.search(r'<a:prstGeom prst="(\w+)"', blk).group(1)
+    x, y, w, h, rot, fh, fv = xf
+    xm = re.search(r"<a:xfrm\b[^>]*>.*?</a:xfrm>", blk, re.S)
+    if prst in ("straightConnector1", "bentConnector3", "curvedConnector3"):
+        # turned half round about its centre: same route, other way; the middle segment mirrors
+        xt = re.match(r"<a:xfrm\b[^>]*>", xm.group(0)).group(0)
+        new_x = _set_attr(xt, "rot", str(int(round((rot + 180.0) % 360.0 * 60000)) % 21600000)) + xm.group(0)[len(xt):]
+        out = blk[:xm.start()] + new_x + blk[xm.end():]
+        if prst != "straightConnector1":
+            am = re.search(r'<a:gd name="adj1" fmla="val (-?\d+)"\s*/>', out)
+            adj = int(am.group(1)) if am else 50000
+            gd = '<a:gd name="adj1" fmla="val %d"/>' % (100000 - adj)
+            if am:
+                out = out.replace(am.group(0), gd, 1)
+            else:
+                out = re.sub(r'(<a:prstGeom prst="%s")\s*(?:/>|>\s*(?:<a:avLst\s*/>)?\s*</a:prstGeom>)' % prst,
+                             lambda m: m.group(1) + "><a:avLst>%s</a:avLst></a:prstGeom>" % gd, out, count=1)
+        return out
+    if prst not in ("bentConnector2", "curvedConnector2"):
+        return None
+    # one bend: start, corner, end; drawn from the old end over the same corner to the old start
+    S, C, E = _to_slide(xf, 0.0, 0.0), _to_slide(xf, w, 0.0), _to_slide(xf, w, h)
+    w2, h2 = math.hypot(C[0] - E[0], C[1] - E[1]), math.hypot(S[0] - C[0], S[1] - C[1])
+    if w2 < 1 and h2 < 1:
+        return None
+    u = ((C[0] - E[0]) / w2, (C[1] - E[1]) / w2) if w2 >= 1 else None
+    v = ((S[0] - C[0]) / h2, (S[1] - C[1]) / h2) if h2 >= 1 else None
+    if u is None:
+        u = (v[1], -v[0])
+    if v is None:
+        v = (-u[1], u[0])
+    flip = u[0] * v[1] - u[1] * v[0] < 0
+    ang = math.degrees(math.atan2(u[1], u[0])) % 360.0
+    cx, cy = (E[0] + S[0]) / 2.0, (E[1] + S[1]) / 2.0
+    attrs = (' rot="%d"' % (int(round(ang * 60000)) % 21600000) if int(round(ang * 60000)) % 21600000 else "") + \
+        (' flipV="1"' if flip else "")
+    new = '<a:xfrm%s><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>' % (
+        attrs, round(cx - w2 / 2.0), round(cy - h2 / 2.0), round(w2), round(h2))
+    return blk[:xm.start()] + new + blk[xm.end():]
+
+
+def fix_connectors(pkg: Package, pairs_by_slide, rep: Report, soffice_cmd=None, oslides=None, routes=None):
+    """A connector glued to a shape names one of the shape's connection points; PowerPoint re-routes
+    the connector to that point as soon as the shape is moved, and LibreOffice does so when it opens
+    the file.  LibreOffice 24.2 and newer write Impress's glue-point number, which is a different
+    point on an ellipse and on many other shapes; the point that really lies under the connector's end
+    is written instead.  Outlines get a connection point there; a built-in shape that has none there
+    keeps the connector where it is, unglued (it would jump otherwise).
+    Connectors written back to front are turned round; where PowerPoint's connector of that kind runs
+    elsewhere than Impress's (Impress's 'line connector' has a slanted middle part, its curves bend
+    their own way), the connector follows Impress's route exactly (routes: from odp_layout_boxes)."""
+    presets, fixed, added, loose, turned, rerouted, drawn = None, 0, 0, 0, 0, 0, 0
+    drawn_ids = pkg.cxn_drawn = {}                   # part -> ids of connectors now drawn as line shapes
+    tol = 5400.0                                     # 0.15 mm
+    odp_ends, odp_route = {}, {}                     # (part, id) -> ODP start and end point / route
+    route_of = {}
+    for si, sl in enumerate(oslides or []):
+        conns = [el for el in sl["page"].iter(q("draw", "connector"))]
+        rts = (routes or {}).get(sl["name"])
+        if rts is not None and len(rts) == len(conns):
+            for el, d in zip(conns, rts):
+                route_of[id(el)] = d
+    for slide_pairs in pairs_by_slide:
+        for o, p in slide_pairs:
+            el = o["el"]
+            if p["tag"] == "cxnSp" and local(el.tag) == "connector" and not ga(el, "draw", "transform"):
+                pts = [length_emu(ga(el, "svg", a)) for a in ("x1", "y1", "x2", "y2")]
+                if None not in pts:
+                    ends = ((pts[0], pts[1]), (pts[2], pts[3]))
+                    odp_ends[(p["part"], p["id"])] = ends
+                    if route_of.get(id(el)):
+                        try:
+                            odp_route[(p["part"], p["id"])] = _impress_route(route_of[id(el)], *ends)
+                        except Exception:
+                            pass
+    for part in pkg.slide_parts():
+        s = pkg.text(part)
+        if "<p:cxnSp>" not in s:
+            continue
+        blocks = _top_level_blocks(s)
+        edits = []                                   # (start, end, new text), applied back to front
+        site_adds = {}                               # shape id -> [new local points]
+        for cid, (tag, start, end) in blocks.items():
+            if tag != "cxnSp":
+                continue
+            blk = s[start:end]
+            cxf = _xfrm_attrs(blk)
+            if not cxf or not re.search(r'<a:prstGeom prst="(?:straight|bent|curved)Connector\d"', blk):
+                continue
+            oe = odp_ends.get((part, cid))
+            new_blk = blk
+            if oe:
+                ps, pe = _to_slide(cxf, 0.0, 0.0), _to_slide(cxf, cxf[2], cxf[3])
+
+                def near(a, b):
+                    return math.hypot(a[0] - b[0], a[1] - b[1]) <= tol
+                if near(ps, oe[1]) and near(pe, oe[0]) and not near(ps, oe[0]):
+                    rb = _reverse_connector(new_blk, cxf, oe[0], oe[1])
+                    nxf = _xfrm_attrs(rb) if rb else None
+                    if nxf and near(_to_slide(nxf, 0.0, 0.0), oe[0]) and near(_to_slide(nxf, nxf[2], nxf[3]), oe[1]):
+                        new_blk, cxf = rb, nxf
+                        turned += 1
+                segs = odp_route.get((part, cid))
+                mp = re.search(r'<a:prstGeom prst="(\w+)"\s*(?:/>|>(.*?)</a:prstGeom>)', new_blk, re.S)
+                if segs and mp:
+                    if presets is None:
+                        presets = lo_presets(soffice_cmd)
+                    av = _preset_adjust(mp.group(2))
+                    try:
+                        mine = preset_outline(presets, mp.group(1), av, (max(cxf[2], 1.0), max(cxf[3], 1.0))) \
+                            if av is not None else None
+                    except Exception:
+                        mine = None
+                    if mine:
+                        mine = [[_to_slide(cxf, *pt) for pt in pl] for pl in mine]
+                        route = [_segments_polyline(segs)]
+                        if outlines_differ(route, mine):
+                            fit = _bent_connector(segs)   # PowerPoint's own elbow connector if it can
+                            if fit:
+                                fx = _xfrm_attrs(fit[0])
+                                fm = re.search(r'prst="(\w+)"><a:avLst>(.*?)</a:avLst>', fit[1])
+                                try:
+                                    fo = preset_outline(presets, fm.group(1), _preset_adjust(fm.group(2)),
+                                                        (max(fx[2], 1.0), max(fx[3], 1.0)))
+                                    if not fo or outlines_differ(route, [[_to_slide(fx, *pt) for pt in pl]
+                                                                         for pl in fo]):
+                                        fit = None
+                                except Exception:
+                                    fit = None
+                            xfrm, geo = fit or _route_geometry(segs)
+                            xm = re.search(r"<a:xfrm\b[^>]*>.*?</a:xfrm>", new_blk, re.S)
+                            new_blk = new_blk[:xm.start()] + xfrm + new_blk[xm.end():]
+                            new_blk = re.sub(r'<a:prstGeom prst="\w+"\s*(?:/>|>.*?</a:prstGeom>)',
+                                             lambda m_: geo, new_blk, count=1, flags=re.S)
+                            cxf = _xfrm_attrs(new_blk)
+                            if fit:
+                                rerouted += 1
+                            else:
+                                # no PowerPoint connector runs like this (and LibreOffice redraws a connector
+                                # from its box corners): a plain line shape along the exact route, unglued
+                                loose += len(re.findall(r"<a:(?:st|end)Cxn\b[^>]*/>", new_blk))
+                                new_blk = re.sub(r"<p:cNvCxnSpPr\b(?:[^>]*/>|.*?</p:cNvCxnSpPr>)", "<p:cNvSpPr/>",
+                                                 new_blk, count=1, flags=re.S)
+                                new_blk = re.sub(r"^<p:cxnSp\b", "<p:sp", new_blk)
+                                new_blk = re.sub(r"</p:cxnSp>$", "</p:sp>", new_blk)
+                                new_blk = new_blk.replace("<p:nvCxnSpPr>", "<p:nvSpPr>", 1).replace(
+                                    "</p:nvCxnSpPr>", "</p:nvSpPr>", 1)
+                                drawn += 1
+                                drawn_ids.setdefault(part, set()).add(cid)
+                                edits.append((start, end, new_blk))
+                                continue
+            ends = oe or (_to_slide(cxf, 0.0, 0.0), _to_slide(cxf, cxf[2], cxf[3]))
+            for which, (ex, ey) in (("stCxn", ends[0]), ("endCxn", ends[1])):
+                cm = re.search(r'<a:%s id="(\d+)" idx="(\d+)"\s*/>' % which, new_blk)
+                if not cm:
+                    continue
+                tid, idx = int(cm.group(1)), int(cm.group(2))
+                tgt = blocks.get(tid)
+                if not tgt or tgt[0] not in ("sp", "pic"):
+                    continue
+                tblk = s[tgt[1]:tgt[2]]
+                txf = _xfrm_attrs(tblk)
+                if not txf or txf[2] <= 0 or txf[3] <= 0:
+                    continue
+                if presets is None:
+                    presets = lo_presets(soffice_cmd)
+                try:
+                    sites = _connection_sites(tblk, presets, txf[2], txf[3])
+                except Exception:
+                    sites = None
+                if sites is None:
+                    continue
+                sites = sites + site_adds.get(tid, [])
+                best = min(range(len(sites)), default=None,
+                           key=lambda k: math.hypot(_to_slide(txf, *sites[k])[0] - ex, _to_slide(txf, *sites[k])[1] - ey))
+                if best is not None:
+                    bx, by = _to_slide(txf, *sites[best])
+                    if math.hypot(bx - ex, by - ey) <= tol:
+                        if best != idx:
+                            new_blk = new_blk.replace(cm.group(0), '<a:%s id="%d" idx="%d"/>' % (which, tid, best), 1)
+                            fixed += 1
+                        continue
+                if "<a:custGeom>" in tblk:          # an outline: give it a connection point right there
+                    site_adds.setdefault(tid, []).append(_from_slide(txf, ex, ey))
+                    new_blk = new_blk.replace(cm.group(0), '<a:%s id="%d" idx="%d"/>' % (which, tid, len(sites)), 1)
+                    added += 1
+                else:                                 # no such point on PowerPoint's shape: keep it in place
+                    new_blk = new_blk.replace(cm.group(0), "", 1)
+                    loose += 1
+            if new_blk != blk:
+                edits.append((start, end, new_blk))
+        for tid, pts in site_adds.items():
+            tag, start, end = blocks[tid]
+            tblk = s[start:end]
+            txf = _xfrm_attrs(tblk)
+            mc = re.search(r"<a:custGeom>(.*?)</a:custGeom>", tblk, re.S)
+            geo = mc.group(0)
+            used = set(re.findall(r'<a:gd name="([^"]+)"', geo))
+            gds, cxns = [], []
+            for k, (px, py) in enumerate(pts):
+                n = 1
+                while "cxnX%d" % n in used:
+                    n += 1
+                used.update(("cxnX%d" % n, "cxnY%d" % n))
+                gds.append('<a:gd name="cxnX%d" fmla="*/ w %d 100000"/><a:gd name="cxnY%d" fmla="*/ h %d 100000"/>'
+                           % (n, round(px / txf[2] * 100000), n, round(py / txf[3] * 100000)))
+                fx, fy = px / txf[2], py / txf[3]       # the side it leaves from
+                side = min((fy, 16200000), (fx, 10800000), (1 - fy, 5400000), (1 - fx, 0))[1]
+                cxns.append('<a:cxn ang="%d"><a:pos x="cxnX%d" y="cxnY%d"/></a:cxn>' % (side, n, n))
+            if re.search(r"<a:gdLst\s*/>", geo):
+                geo = re.sub(r"<a:gdLst\s*/>", "<a:gdLst>%s</a:gdLst>" % "".join(gds), geo, count=1)
+            elif "</a:gdLst>" in geo:
+                geo = geo.replace("</a:gdLst>", "".join(gds) + "</a:gdLst>", 1)
+            else:
+                geo = geo.replace("<a:custGeom>", "<a:custGeom><a:avLst/><a:gdLst>%s</a:gdLst>" % "".join(gds), 1) \
+                    if "<a:avLst" not in geo else re.sub(r"(<a:avLst\s*/>|</a:avLst>)", lambda m: m.group(1) +
+                                                         "<a:gdLst>%s</a:gdLst>" % "".join(gds), geo, count=1)
+            if re.search(r"<a:cxnLst\s*/>", geo):
+                geo = re.sub(r"<a:cxnLst\s*/>", "<a:cxnLst>%s</a:cxnLst>" % "".join(cxns), geo, count=1)
+            elif "</a:cxnLst>" in geo:
+                geo = geo.replace("</a:cxnLst>", "".join(cxns) + "</a:cxnLst>", 1)
+            else:
+                anchor = re.search(r"<a:rect\b|<a:pathLst\b", geo)
+                if not anchor:
+                    raise ValueError("outline without a path list")
+                geo = geo[:anchor.start()] + ("<a:ahLst/>" if "<a:ahLst" not in geo else "") + \
+                    "<a:cxnLst>%s</a:cxnLst>" % "".join(cxns) + geo[anchor.start():]
+            edits.append((start, end, tblk[:mc.start()] + geo + tblk[mc.end():]))
+        if edits:
+            for start, end, txt in sorted(edits, reverse=True):
+                s = s[:start] + txt + s[end:]
+            pkg.set_text(part, s)
+    if rerouted:
+        rep.add("ok", "Connector", "%d connector(s) set to run along exactly the route Impress draws (LibreOffice writes "
+                "another route or bends them elsewhere)" % rerouted)
+    if drawn:
+        rep.add("ok", "Connector", "%d connector(s) with a slanted or curved route that PowerPoint's connectors cannot "
+                "follow are drawn as lines along Impress's exact route (no longer glued to their shapes)" % drawn)
+    if turned:
+        rep.add("ok", "Connector", "%d connector(s) turned the right way round (LibreOffice writes them from end to "
+                "start, so PowerPoint would put their arrowheads on the wrong end)" % turned)
+    if fixed or added:
+        rep.add("ok", "Connector", "%d connector end(s) glued to the point of the shape they touch in Impress "
+                "(LibreOffice names another point, so the line would jump there when the shape is moved)"
+                % (fixed + added))
+    if loose:
+        rep.add("info", "Connector", "%d connector end(s) are kept exactly in place but no longer glued to their shape "
+                "(PowerPoint has no matching connection point or connector for them): they do not follow the shape "
+                "when it is moved in PowerPoint" % loose)
+
+
+# Arrowheads: PowerPoint has three widths and three lengths, each a multiple of the line width (lines
+# thinner than 2 pt count as 2 pt); its open arrow is half a step larger.  LibreOffice reads them the
+# same way, but its export always writes medium/medium, whatever size Impress draws.
+_ARROW_STEPS = (("sm", 2.0), ("med", 3.0), ("lg", 5.0))
+_ARROW_MIN_LINE = 25400.0                           # 2 pt in EMU (LibreOffice: 0.70 mm)
+
+
+def _svg_path_points(d: str):
+    """All points of an SVG path (end and control points, absolute)."""
+    toks = re.findall(r"[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?", d or "")
+    nargs = {"M": 2, "L": 2, "T": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "A": 7, "Z": 0}
+    x = y = sx = sy = 0.0
+    pts, cmd, i = [], None, 0
+    while i < len(toks):
+        t = toks[i]
+        if t.isalpha():
+            cmd, i = t, i + 1
+            if cmd in "Zz":
+                x, y = sx, sy
+            continue
+        if cmd is None or cmd in "Zz":
+            raise ValueError("bad path")
+        up, rel = cmd.upper(), cmd.islower()
+        n = nargs[up]
+        if i + n > len(toks):
+            break
+        a = [float(v) for v in toks[i:i + n]]
+        i += n
+        if up == "H":
+            x = x + a[0] if rel else a[0]
+            pts.append((x, y))
+        elif up == "V":
+            y = y + a[0] if rel else a[0]
+            pts.append((x, y))
+        else:
+            if up == "A":
+                a = a[5:7]
+            seg = [(a[k] + (x if rel else 0.0), a[k + 1] + (y if rel else 0.0)) for k in range(0, len(a), 2)]
+            pts.extend(seg)
+            x, y = seg[-1]
+            if up == "M":
+                sx, sy = x, y
+                cmd = "l" if rel else "L"
+    return pts
+
+
+def _marker_ratio(doc: OdpDoc, name: str):
+    """Length / width of an Impress line-end marker (Impress scales its outline evenly to the marker
+    width), or None."""
+    for root in (doc.styles, doc.content):
+        if root is None:
+            continue
+        for m in root.iter(q("draw", "marker")):
+            if ga(m, "draw", "name") == name:
+                pts = _svg_path_points(ga(m, "svg", "d", ""))
+                if not pts:
+                    return None
+                xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+                wdt, hgt = max(xs) - min(xs), max(ys) - min(ys)
+                return hgt / wdt if wdt > 0 and hgt > 0 else None
+    return None
+
+
+def fix_arrowheads(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
+    """Arrowheads in the size Impress draws them, as near as PowerPoint's nine sizes allow.  Where
+    even the nearest size differs visibly, the spot is noted for CHECK 3 (pkg.arrow_marks)."""
+    changed, worst, marks = 0, 0.0, {}
+    parts = pkg.slide_parts()
+    for si, slide_pairs in enumerate(pairs_by_slide):
+        if si >= len(parts):
+            break
+        for o, p in slide_pairs:
+            el = o["el"]
+            if p["tag"] not in ("sp", "cxnSp"):
+                continue
+            ends = []
+            for side in ("start", "end"):
+                nm = doc.shape_prop(el, "draw", "marker-" + side)
+                if nm:
+                    ends.append((side, nm, length_emu(doc.shape_prop(el, "draw", "marker-%s-width" % side))))
+            if not ends:
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], p["tag"]) or \
+                shape_span(s, p["id"], "sp" if p["tag"] == "cxnSp" else "cxnSp")   # redrawn connector
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            lm = re.search(r"<a:ln\b([^>]*?)(/?)>", blk)
+            if not lm or lm.group(2):
+                continue
+            wm = re.search(r'\bw="(\d+)"', lm.group(1))
+            lw = float(wm.group(1)) if wm else (length_emu(doc.shape_prop(el, "svg", "stroke-width")) or 0.0)
+            base = max(lw, _ARROW_MIN_LINE)
+            swap = local(el.tag) in ("circle", "ellipse") and ga(el, "draw", "kind") == "arc"
+            new_blk = blk
+            for side, nm, mw in ends:
+                ratio = _marker_ratio(doc, nm)
+                if not mw or mw <= 0 or not ratio:
+                    continue
+                tagname = "headEnd" if (side == "start") != swap else "tailEnd"
+                em = re.search(r"<a:%s\b[^>]*/>" % tagname, new_blk)
+                if not em or re.search(r'\btype="none"', em.group(0)) or not re.search(r'\btype="', em.group(0)):
+                    continue
+                kind = re.search(r'\btype="(\w+)"', em.group(0)).group(1)
+                bump = 0.5 if kind == "arrow" else 0.0
+                want_w, want_l = mw, mw * ratio
+
+                def nearest(want):
+                    return min(_ARROW_STEPS, key=lambda st: abs((st[1] + bump) * base - want))
+                sw, sl = nearest(want_w), nearest(want_l)
+                tag = _set_attr(_set_attr(em.group(0), "w", sw[0]), "len", sl[0])
+                if tag != em.group(0):
+                    new_blk = new_blk.replace(em.group(0), tag, 1)
+                    changed += 1
+                off = max(abs((sw[1] + bump) * base - want_w), abs((sl[1] + bump) * base - want_l))
+                if off > 3600:                       # more than 0.1 mm off even at the nearest size
+                    worst = max(worst, off)
+                    xf = _xfrm_attrs(new_blk)
+                    tip = None
+                    if local(el.tag) in ("line", "connector") and not ga(el, "draw", "transform"):
+                        tp = [length_emu(ga(el, "svg", a)) for a in (("x1", "y1") if side == "start" else ("x2", "y2"))]
+                        tip = tuple(tp) if None not in tp else None
+                    elif xf and re.search(r'<a:prstGeom prst="(?:line|straightConnector1|bentConnector\d|curvedConnector\d)"',
+                                          new_blk):
+                        tip = _to_slide(xf, *((0.0, 0.0) if tagname == "headEnd" else (xf[2], xf[3])))
+                    if tip:
+                        cx, cy = tip
+                        r = max(want_l, (sl[1] + bump) * base, want_w, (sw[1] + bump) * base) + lw + 18000
+                        marks.setdefault(si, []).append((cx - r, cy - r, 2 * r, 2 * r))
+            if new_blk != blk:
+                pkg.set_text(p["part"], s[:span[0]] + new_blk + s[span[1]:])
+    pkg.arrow_marks = marks
+    if changed:
+        rep.add("ok", "Arrows", "%d arrowhead(s) set to the PowerPoint size nearest to Impress's (LibreOffice writes "
+                "every arrowhead as 'medium')" % changed)
+    if worst:
+        rep.add("info", "Arrows", "PowerPoint offers only nine arrowhead sizes, in steps of the line width: some "
+                "arrowheads are up to %.1f mm longer, shorter, wider or narrower than in Impress (the line itself "
+                "is in place)" % (worst / 36000.0))
 
 
 # --- pictures -----------------------------------------------------------------
@@ -5371,7 +7498,8 @@ def odp_para_bullet(doc: OdpDoc, shape_el, p_el, parent):
         ch = ga(lvl, "text", "bullet-char") or ""
         if not ch.strip():
             return None
-        return {"kind": "char", "char": ch, "num": None, "size": size, "color": color}
+        return {"kind": "char", "char": ch, "num": None, "size": size, "color": color,
+                "font": _odp_font_family(doc, tp)}
     if kind == "list-level-style-number":
         fmt = ga(lvl, "style", "num-format")
         if not fmt:
@@ -5383,6 +7511,150 @@ def odp_para_bullet(doc: OdpDoc, shape_el, p_el, parent):
     if kind == "list-level-style-image":
         return {"kind": "image", "char": None, "num": None, "size": None, "color": None}
     return "unknown"
+
+
+def _odp_font_family(doc: OdpDoc, tp):
+    """The font family a <style:text-properties> names (fo:font-family, or style:font-name looked up
+    in the font declarations), or None."""
+    if tp is None:
+        return None
+    fam = ga(tp, "fo", "font-family")
+    if not fam:
+        name = ga(tp, "style", "font-name")
+        if not name:
+            return None
+        fam = name
+        for root in (doc.content, doc.styles):
+            if root is None:
+                continue
+            for ff in root.iter(q("style", "font-face")):
+                if ga(ff, "style", "name") == name:
+                    fam = ga(ff, "svg", "font-family") or name
+                    break
+    return fam.strip("'\" ") or None
+
+
+# LibreOffice's PPTX export swaps Impress's own bullet font (OpenSymbol, called StarSymbol in old files)
+# for look-alike characters of Wingdings / Symbol, whose shapes and sizes differ from what Impress draws.
+OWN_BULLET_FONTS = ("opensymbol", "starsymbol")
+MS_BULLET_FONTS = ("symbol", "wingdings", "wingdings 2", "wingdings 3", "webdings")
+
+
+def _opensymbol_embeddable(loc: FontLocator) -> bool:
+    """True when fix_fonts will be able to embed OpenSymbol (installed here, licence allows it)."""
+    try:
+        if not loc.have_fc or not loc.installed("OpenSymbol"):
+            return False
+        slots, _problems = loc.files_for("OpenSymbol")
+        ff = slots.get("regular")
+        if ff is None or not ff.embeddable()[0] or len(ff.data) > 30 * 1024 * 1024:
+            return False
+        if ff.cff:
+            import importlib.util
+            return importlib.util.find_spec("fontTools") is not None
+        return True
+    except Exception:
+        return False
+
+
+def fix_bullet_fonts(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report, embed: bool = True,
+                     loc: FontLocator | None = None):
+    """Give bullets back the character and font Impress draws them with (OpenSymbol), where LibreOffice
+    replaced them by a Wingdings / Symbol stand-in.  The font is then embedded by fix_fonts, so
+    PowerPoint draws the very same glyph; finish_bullet_fonts puts the stand-ins back if that did
+    not happen (Windows has no OpenSymbol: its bullets would show as empty boxes).  Each stand-in is
+    only changed back when every paragraph that uses it shows the same OpenSymbol character in
+    Impress.  Master and layout list styles are included on purpose: that is where Impress's default
+    bullets live."""
+    if not embed or loc is None or not _opensymbol_embeddable(loc):
+        return
+    lists = PptxListStyles(pkg)
+    seen, clash = {}, set()
+    for pairs in pairs_by_slide:
+        for o, p in pairs:
+            if p["tag"] != "sp" or o["kind"] not in ("text", "shape") or p.get("math"):
+                continue
+            el = o["el"].find(q("draw", "text-box")) if o["kind"] == "text" else o["el"]
+            tb = p["el"].find(q("p", "txBody"))
+            if el is None or tb is None:
+                continue
+            oparas, pparas = odf_paragraphs(el), tb.findall(q("a", "p"))
+            if len(oparas) != len(pparas):
+                continue
+            parent = {c: e for e in el.iter() for c in e}
+            for (pe, _lv), pp in zip(oparas, pparas):
+                if not norm_text(odf_para_text(pe)):
+                    continue
+                ob = odp_para_bullet(doc, o["el"], pe, parent)
+                if not isinstance(ob, dict) or ob["kind"] != "char":
+                    continue
+                pb = lists.bullet(p["part"], p["el"], pp)
+                if not pb or pb.get("kind") != "char" or not pb.get("char"):
+                    continue
+                key = ((pb.get("font") or "").lower(), pb["char"])
+                if key[0] not in MS_BULLET_FONTS:
+                    continue
+                if (ob.get("font") or "").lower() not in OWN_BULLET_FONTS:
+                    clash.add(key)            # the author chose this stand-in font: leave it
+                    continue
+                if seen.setdefault(key, ob["char"]) != ob["char"]:
+                    clash.add(key)
+    swap = {k: v for k, v in seen.items() if k not in clash}
+    if not swap:
+        return
+    pat = re.compile(r'<a:buFont\b[^>]*?\btypeface="([^"]*)"[^>]*/>(\s*)<a:buChar char="([^"]*)"\s*/>')
+    undo = {}                                # part -> original snippets, in document order
+
+    def sub(m, name):
+        ch = swap.get((m.group(1).lower(), html.unescape(m.group(3))))
+        if ch is None:
+            return m.group(0)
+        undo.setdefault(name, []).append(m.group(0))
+        return '<a:buFont typeface="OpenSymbol"/>%s<a:buChar char="%s"/>' % (
+            m.group(2), xml_escape(ch, {'"': "&quot;"}))
+    for name in list(pkg.order):
+        if not (name.startswith(("ppt/slides/", "ppt/slideLayouts/", "ppt/slideMasters/"))
+                and name.endswith(".xml")):
+            continue
+        xml = pkg.text(name)
+        if "<a:buFont" not in xml or 'typeface="OpenSymbol"' in xml:
+            continue                         # (OpenSymbol already there: undoing could not tell them apart)
+        new = pat.sub(lambda m: sub(m, name), xml)
+        if new != xml:
+            pkg.set_text(name, new)
+    if undo:
+        pkg.bullet_undo = undo
+        pkg.bullet_chars = " ".join(sorted(set(swap.values())))
+
+
+_OWN_BULLET_RE = re.compile(r'<a:buFont typeface="OpenSymbol"/>\s*<a:buChar char="[^"]*"/>')
+
+
+def finish_bullet_fonts(pkg: Package, rep: Report):
+    """After fix_fonts: keep Impress's bullet symbols only if OpenSymbol really was embedded;
+    otherwise put LibreOffice's Wingdings/Symbol stand-ins back."""
+    undo = getattr(pkg, "bullet_undo", None)
+    if not undo:
+        return
+    pkg.bullet_undo = None
+    n = sum(len(v) for v in undo.values())
+    pres = pkg.text("ppt/presentation.xml") if "ppt/presentation.xml" in pkg.parts else ""
+    if re.search(r'<p:embeddedFont>\s*<p:font typeface="OpenSymbol"', pres):
+        rep.add("ok", "Bullets", "%d bullet setting(s) use Impress's own bullet symbols again (%s from the "
+                "OpenSymbol font, which is embedded) instead of the Wingdings/Symbol look-alikes LibreOffice "
+                "puts in, so the bullets have exactly the shape and size Impress gives them"
+                % (n, getattr(pkg, "bullet_chars", "")))
+        return
+    for name, originals in undo.items():
+        if name not in pkg.parts:
+            continue
+        left = list(originals)
+        xml = pkg.text(name)
+        new = _OWN_BULLET_RE.sub(lambda m: left.pop(0) if left else m.group(0), xml)
+        if new != xml:
+            pkg.set_text(name, new)
+    rep.add("info", "Bullets", "bullets keep LibreOffice's Wingdings/Symbol look-alikes: Impress's own bullet "
+            "font (OpenSymbol) could not be embedded, and Windows does not have it", quiet=True)
 
 
 _BU_KIND = {"buNone": None, "buChar": "char", "buAutoNum": "num", "buBlip": "image"}
@@ -5670,6 +7942,31 @@ def compare_links(doc: OdpDoc, pkg: Package, pairs_by_slide):
                 probs.append("slide %d: %d of %d hyperlink(s) in '%s' are missing or point elsewhere" %
                              (si + 1, len(want) - hit, len(want), o["name"] or p["name"]))
     return ok, n, probs
+
+
+def fix_slide_size(pkg: Package, doc: OdpDoc, rep: Report):
+    """LibreOffice writes the slide size with a small rounding error (28 cm becomes 28.0017 cm), which
+    makes PowerPoint's slide a little larger than Impress's: the exact size from the ODP is written."""
+    ss = doc.slide_size()
+    if not ss or None in ss:
+        return
+    s = pkg.text("ppt/presentation.xml")
+    m = re.search(r"<p:sldSz\b[^>]*/>", s)
+    if not m:
+        return
+    cx, cy = re.search(r'\scx="(\d+)"', m.group(0)), re.search(r'\scy="(\d+)"', m.group(0))
+    if not cx or not cy:
+        return
+    w, h = int(round(ss[0])), int(round(ss[1]))
+    if (int(cx.group(1)), int(cy.group(1))) == (w, h):
+        return
+    if abs(int(cx.group(1)) - w) > 36000 or abs(int(cy.group(1)) - h) > 36000:
+        return                                    # more than rounding (1 mm): leave it to CHECK 1
+    tag = _set_attr(_set_attr(m.group(0), "cx", str(w)), "cy", str(h))
+    pkg.set_text("ppt/presentation.xml", s[:m.start()] + tag + s[m.end():])
+    off = max(int(cx.group(1)) - w, int(cy.group(1)) - h, key=abs) / 36000.0
+    rep.add("ok", "Slide size", "slide size set to exactly %.2f x %.2f cm as in Impress (LibreOffice writes it "
+            "%.4f mm too %s)" % (w / 360000.0, h / 360000.0, abs(off), "large" if off > 0 else "small"), quiet=True)
 
 
 def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, rep: Report):
@@ -5978,7 +8275,7 @@ def pdf_pages(pdf: str) -> int:
         return len(re.findall(rb"/Type\s*/Page(?![s\w])", fh.read()))
 
 
-def render_pages(lo: LibreOffice, src: str, workdir: str, tag: str, pdf: str | None = None):
+def render_pages(lo: LibreOffice, src: str, workdir: str, tag: str, pdf: str | None = None, dpi: int = VISUAL_DPI):
     """Rasterise every page; returns a list with a PPM path, or None for a page that failed."""
     out = os.path.join(workdir, "render_" + tag)
     os.makedirs(out, exist_ok=True)
@@ -5991,7 +8288,7 @@ def render_pages(lo: LibreOffice, src: str, workdir: str, tag: str, pdf: str | N
         m = re.search(r"-(\d+)\.ppm$", f)
         return int(m.group(1)) if m else 0
     try:
-        r = run(["pdftoppm", "-r", str(VISUAL_DPI), pdf, prefix], timeout=900)
+        r = run(["pdftoppm", "-r", str(dpi), pdf, prefix], timeout=900)
         files = sorted(glob.glob(glob.escape(prefix) + "-*.ppm"), key=num)
         if r.returncode == 0 and len(files) == n:
             return files
@@ -6002,7 +8299,7 @@ def render_pages(lo: LibreOffice, src: str, workdir: str, tag: str, pdf: str | N
     for i in range(1, n + 1):
         pp = os.path.join(out, "single_%d" % i)
         try:
-            run(["pdftoppm", "-r", str(VISUAL_DPI), "-f", str(i), "-l", str(i), "-singlefile", pdf, pp],
+            run(["pdftoppm", "-r", str(dpi), "-f", str(i), "-l", str(i), "-singlefile", pdf, pp],
                 timeout=300)
         except Exception:
             pass
@@ -6071,6 +8368,118 @@ def _diff_pct(a, b, skip=()):
     return 100.0 * changed / (wa * ha)
 
 
+def _moved_tiles(ia, ib, skip=()):
+    """Places where the two page images cannot be laid on top of each other: a pixel that has no
+    pixel of nearly the same brightness (grey difference at most half of black-on-white) within one
+    pixel in the other image, looked at both ways.  One pixel of play absorbs anti-aliasing and the
+    0.01-0.02 mm rounding of LibreOffice's PPTX reader; anything drawn further away is caught.
+    Returns [(x, y, dx, dy, n)] per VISUAL_FINE_TILE tile with at least VISUAL_FINE_MIN_PIXELS such
+    pixels: (dx, dy) is the shift (pixels) that lines the tile up best, or None when no shift does
+    (something drawn differently rather than moved).  skip: pixel rectangles (x0, y0, x1, y1) left
+    out.  Needs numpy."""
+    import numpy as np
+    wa, ha, da = ia
+    wb, hb, db = ib
+    if (wa, ha) != (wb, hb):
+        return [(0, 0, None, None, wa * ha)]
+    x = np.frombuffer(da, dtype=np.uint8).reshape(ha, wa, 3).astype(np.int32)
+    y = np.frombuffer(db, dtype=np.uint8).reshape(ha, wa, 3).astype(np.int32)
+    a = x[..., 0] * 3 + x[..., 1] * 6 + x[..., 2]          # grey 0..2550
+    b = y[..., 0] * 3 + y[..., 1] * 6 + y[..., 2]
+    for x0, y0, x1, y1 in skip:                            # left out: the same in both pictures
+        a[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = 0
+        b[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = 0
+
+    def unmatched(p, r):
+        rp = np.pad(r, 1, mode="edge")
+        ok = np.zeros(p.shape, dtype=bool)
+        for sy in (0, 1, 2):
+            for sx in (0, 1, 2):
+                ok |= np.abs(p - rp[sy:sy + ha, sx:sx + wa]) <= 1275
+        return ~ok
+    bad = unmatched(a, b) | unmatched(b, a)
+    T, M, K = VISUAL_FINE_TILE, 4, VISUAL_FINE_MIN_PIXELS
+    if int(bad.sum()) < K:
+        return []
+    bp = np.pad(b, M, mode="edge")
+    out = []
+
+    def starts(n):                                         # tiles cover the page to its very edge
+        st = list(range(0, n - T + 1, T))
+        if n >= T and st[-1] + T < n:
+            st.append(n - T)
+        return st
+    for y0 in starts(ha):
+        for x0 in starts(wa):
+            n = int(bad[y0:y0 + T, x0:x0 + T].sum())
+            if n < K:
+                continue
+            pa = a[y0:y0 + T, x0:x0 + T]
+            rs = {}
+            for dy in range(-M, M + 1):
+                for dx in range(-M, M + 1):
+                    rs[(dx, dy)] = int(np.abs(pa - bp[y0 + M + dy:y0 + M + dy + T, x0 + M + dx:x0 + M + dx + T]).sum())
+            r0, rmin = rs[(0, 0)], min(rs.values())
+            if rmin >= 0.5 * r0:
+                out.append((x0, y0, None, None, n))        # no shift explains it: drawn differently
+                continue
+            fits = [k for k, v in rs.items() if v <= rmin * 1.15 + 2550]
+            dx, dy = min(fits, key=lambda k: k[0] * k[0] + k[1] * k[1])
+            out.append((x0, y0, dx, dy, n))
+    return out
+
+
+def _page_objects(pptx: str):
+    """[[(x0, y0, x1, y1, name)] as fractions of the slide] for each page LibreOffice exports (hidden
+    slides are not exported), top-level objects in drawing order; [] when the file cannot be read."""
+    try:
+        pkg = Package(pptx)
+        m = re.search(r'<p:sldSz\b[^>]*\bcx="(\d+)"[^>]*\bcy="(\d+)"', pkg.text("ppt/presentation.xml"))
+        cx, cy = float(m.group(1)), float(m.group(2))
+        pages = []
+        for part in pkg.slide_parts():
+            s = pkg.text(part)
+            if re.search(r'<p:sld\b[^>]*\bshow="(?:0|false)"', s):
+                continue
+            tree = re.search(r"<p:spTree>(.*)</p:spTree>", s, re.S)
+            objs = []
+            body = tree.group(1) if tree else ""
+            depth, pos = 0, 0
+            for t in re.finditer(r"<(/?)p:(sp|pic|graphicFrame|grpSp|cxnSp)\b[^>]*?(/?)>", body):
+                if t.group(3):
+                    continue
+                if t.group(1):
+                    depth -= 1
+                    if depth == 0:
+                        blk = body[pos:t.end()]
+                        nm = re.search(r'<p:cNvPr\b[^>]*\bname="([^"]*)"', blk)
+                        xf = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"\s*/>\s*<a:ext cx="(\d+)" cy="(\d+)"', blk)
+                        if xf:
+                            x, y, w, h = (float(v) for v in xf.groups())
+                            objs.append((x / cx, y / cy, (x + w) / cx, (y + h) / cy,
+                                         unescape_xml(nm.group(1)) if nm else ""))
+                else:
+                    if depth == 0:
+                        pos = t.start()
+                    depth += 1
+            pages.append(objs)
+        return pages
+    except Exception:
+        return []
+
+
+def _objects_at(objs, points):
+    """Names of the topmost objects under the given points (fractions of the slide), most hits first."""
+    hits = {}
+    for px, py in points:
+        for x0, y0, x1, y1, name in reversed(objs):
+            if x0 <= px <= x1 and y0 <= py <= y1:
+                if name:
+                    hits[name] = hits.get(name, 0) + 1
+                break
+    return [n for n, _ in sorted(hits.items(), key=lambda kv: -kv[1])]
+
+
 def _page_diff(ia, ib, skip, explain):
     """(pct, kinds): % of differing pixels on one page, ignoring `skip` (pixel rectangles).
     When the page only differs inside `explain` areas ([(rect, kind)]), pct is what is left outside
@@ -6104,11 +8513,27 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
         rep.add("warn", "CHECK 3", "skipped: 'pdftoppm' not found (install poppler-utils)")
         return None
     try:
+        if not odp_pdf:
+            odp_pdf = lo.convert(odp, "pdf", os.path.join(workdir, "render_odp"))
+        pptx_pdf = lo.convert(pptx, "pdf", os.path.join(workdir, "render_pptx"))
         a = render_pages(lo, odp, workdir, "odp", odp_pdf)
-        b = render_pages(lo, pptx, workdir, "pptx")
+        b = render_pages(lo, pptx, workdir, "pptx", pptx_pdf)
     except Exception as ex:
         rep.add("warn", "CHECK 3", "skipped: could not render (%s)" % first_line(ex))
         return None
+    fine = {}
+    try:
+        __import__("numpy")                # the fine comparison needs it
+        fine["a"] = render_pages(lo, odp, workdir, "odp_fine", odp_pdf, VISUAL_FINE_DPI)
+        fine["b"] = render_pages(lo, pptx, workdir, "pptx_fine", pptx_pdf, VISUAL_FINE_DPI)
+        if len(fine["a"]) != len(a) or len(fine["b"]) != len(a):
+            fine = {}
+    except ImportError:
+        rep.add("info", "CHECK 3", "the pixel overlay comparison needs python3-numpy ('sudo apt install "
+                "python3-numpy'); only the 0.5 mm comparison was made")
+        fine = {}
+    except Exception:
+        fine = {}
     if len(a) != len(b):
         rep.add("warn", "CHECK 3", "visual: ODP renders %d pages, PPTX %d - compared by content only" % (len(a), len(b)))
         return False
@@ -6122,7 +8547,21 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
                 alt.append(None)
         return alt[i] if len(alt) == len(a) else None
 
+    def alt_fine(i):
+        if alt_pptx and "alt" not in fine:
+            try:
+                apdf = os.path.join(workdir, "render_pptx_tables",
+                                    os.path.splitext(os.path.basename(alt_pptx))[0] + ".pdf")
+                if not os.path.isfile(apdf):          # not drawn yet for the 0.5 mm comparison
+                    apdf = lo.convert(alt_pptx, "pdf", os.path.join(workdir, "render_pptx_tables_fine"))
+                fine["alt"] = render_pages(lo, alt_pptx, workdir, "pptx_tables_fine", apdf, VISUAL_FINE_DPI)
+            except Exception:
+                fine["alt"] = []
+        al = fine.get("alt") or []
+        return al[i] if len(al) == len(a) else None
+
     worst, flagged, per, unrendered, by_ref = 0.0, [], [], [], []
+    moved, objects, fine_failed, fine_excl = [], [], [], {}
     for i, (fa, fb) in enumerate(zip(a, b)):
         try:
             if fa is None or fb is None:
@@ -6146,6 +8585,43 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
         except Exception:
             unrendered.append(i + 1)
             continue
+        if fine:
+            try:
+                fa2, fb2 = fine["a"][i], fine["b"][i]
+                if fa2 is None or fb2 is None:
+                    raise ValueError("page not rendered")
+                ja, jb = _read_ppm(fa2), _read_ppm(fb2)
+
+                def fine_rects(areas):
+                    return [(int(x * ja[0]) - 4, int(y * ja[1]) - 4, int((x + w) * ja[0]) + 5,
+                             int((y + h) * ja[1]) + 5) for x, y, w, h in areas]
+                fskip = fine_rects(list(skip_areas.get(i + 1, ())) + [r for r, _k in explain_areas.get(i + 1, ())])
+                for _r, k_ in explain_areas.get(i + 1, ()):
+                    fine_excl.setdefault(k_, set()).add(i + 1)
+                tiles = _moved_tiles(ja, jb, fskip)
+                if tiles and alt_pptx:
+                    fc2 = alt_fine(i)
+                    if fc2 is not None:
+                        t2 = _moved_tiles(ja, _read_ppm(fc2), fskip)
+                        if sum(t[4] for t in t2) < sum(t[4] for t in tiles):
+                            tiles = t2
+                            if not tiles and i + 1 not in by_ref:
+                                by_ref.append(i + 1)
+                if tiles:
+                    px_mm = 25.4 / VISUAL_FINE_DPI
+                    shifted = [t for t in tiles if t[2] is not None and (t[2] or t[3])]
+                    far = max(shifted or tiles, key=lambda t: ((t[2] or 0) ** 2 + (t[3] or 0) ** 2, t[4]))
+                    dist = ((far[2] ** 2 + far[3] ** 2) ** 0.5 * px_mm) if shifted else None
+                    if not objects:
+                        objects.append(_page_objects(pptx))
+                    pg_objs = objects[0][i] if len(objects[0]) == len(a) else []
+                    names = _objects_at(pg_objs, [((t[0] + VISUAL_FINE_TILE / 2.0) / ja[0],
+                                                   (t[1] + VISUAL_FINE_TILE / 2.0) / ja[1]) for t in tiles])
+                    moved.append((i + 1, dist,
+                                  (far[0] + VISUAL_FINE_TILE / 2.0) * px_mm / 10.0,
+                                  (far[1] + VISUAL_FINE_TILE / 2.0) * px_mm / 10.0, len(tiles), names))
+            except Exception:
+                fine_failed.append(i + 1)
         worst = max(worst, pct)
         for k in kinds:
             explained.setdefault(k, []).append(i + 1)
@@ -6161,15 +8637,41 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
         rep.add("info", "CHECK 3", "slide(s) %s could not be drawn by the PDF renderer, so they were compared "
                 "by content only (CHECK 1 and 2)" % ", ".join(map(str, unrendered)))
     rep.add("ok" if not flagged else "warn", "CHECK 3", msg)
+    if fine:
+        rep.add("ok" if not moved else "warn", "CHECK 3",
+                "overlay  %d/%d slides can be laid exactly on top of the Impress slide (compared at %d dpi: "
+                "nothing is drawn more than one pixel, %.2f mm, away from where Impress draws it)"
+                % (len(a) - len(moved) - len(unrendered) - len(fine_failed), len(a), VISUAL_FINE_DPI,
+                   25.4 / VISUAL_FINE_DPI))
+        if fine_excl:
+            names_ = {"svg": "SVG pictures", "equation": "equations", "arrowhead": "arrowheads",
+                      "bullet": "the up-and-down position of bullet symbols"}
+            rep.add("info", "CHECK 3", "left out of the overlay, because PowerPoint draws them its own way: " + "; ".join(
+                "%s on slide(s) %s" % (names_.get(k_, k_), ", ".join(map(str, sorted(v_))))
+                for k_, v_ in sorted(fine_excl.items())))
+        if "bullet" in fine_excl:
+            rep.add("info", "CHECK 3", "bullet symbols: Impress centres a bullet symbol on its line, while PowerPoint "
+                    "is reported to set it on the baseline of the text (and LibreOffice, reading the PPTX, centres it on "
+                    "PowerPoint's taller line). A PPTX has no setting that moves a bullet up or down by itself, so small "
+                    "bullets (such as Impress's 45 % dots) may sit a little lower in PowerPoint - please look at one "
+                    "slide with bullets in PowerPoint. Their symbol, font, size and colour are checked in CHECK 1, and their "
+                    "place across the slide in this overlay")
+        if fine_failed:
+            rep.add("info", "CHECK 3", "slide(s) %s could not be drawn finely enough for the pixel overlay, so "
+                    "only the 0.5 mm comparison was made for them" % ", ".join(map(str, fine_failed)))
     if by_ref:
         rep.add("info", "CHECK 3", "slide(s) %s were compared through a copy adjusted to how this LibreOffice reads "
-                "PPTX files (table line spacing made for PowerPoint, text highlight, link colour); the delivered "
+                "PPTX files (table line spacing made for PowerPoint, text highlight, link colour, straight lines, shapes "
+                "flipped up-down); the delivered "
                 "file itself is what PowerPoint reads" % ", ".join(map(str, by_ref)), quiet=True)
     if explained.get("svg"):
         rep.add("info", "CHECK 3", "slide(s) %s differ only inside SVG picture(s): the PPTX keeps the SVG itself, "
                 "which PowerPoint 2019 and 365 draw sharply; this LibreOffice (like PowerPoint 2016 and older) "
                 "draws the small stand-in image that Impress stored with it instead"
                 % ", ".join(map(str, explained["svg"])))
+    if explained.get("arrowhead"):
+        rep.add("info", "CHECK 3", "slide(s) %s differ only at arrowheads whose size PowerPoint cannot match exactly "
+                "(see 'Arrows' above)" % ", ".join(map(str, explained["arrowhead"])))
     if explained.get("equation"):
         rep.add("info", "CHECK 3", "slide(s) %s differ only inside equation(s): this LibreOffice shows a PowerPoint "
                 "equation redrawn by its own formula engine or as the stand-in picture stored with it; PowerPoint "
@@ -6178,8 +8680,21 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
     for n, pct in flagged:
         rep.add("warn", "CHECK 3", "slide %d: %.2f %% of pixels differ by more than 0.5 mm - please look at "
                 "this slide" % (n, pct))
+    for n, dist, xc, yc, k, names in moved:
+        if n in [f[0] for f in flagged]:
+            continue
+        what = ("'%s'" % names[0] + (" and %d other object(s)" % (len(names) - 1) if len(names) > 1 else "")
+                if names else "something")
+        rep.add("warn", "CHECK 3", "slide %d: %s %s (%d small area(s), e.g. %.1f cm from the left and %.1f cm "
+                "from the top) - please look at this slide"
+                % (n, what, ("is drawn up to %.1f mm away from where Impress draws it" % dist) if dist else
+                   "is drawn slightly differently from Impress", k, xc, yc))
     rep.add("info", "CHECK 3", "per rendered page: " + ", ".join(per), quiet=True)
-    return not flagged
+    if moved:
+        rep.add("info", "CHECK 3", "not superimposable (slide: largest shift, areas, objects): " + ", ".join(
+            "%d: %s, %d, %s" % (n, "%.2f mm" % dist if dist else "differs", k, "/".join(names[:4]) or "?")
+            for n, dist, _x, _y, k, names in moved), quiet=True)
+    return not flagged and not moved
 
 
 # --------------------------------------------------------------------------- #
@@ -6273,6 +8788,11 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         def scan_and_pair():
             try:
                 ps = scan_pptx(pkg)
+                for sl_ in ps:
+                    ids_ = getattr(pkg, "cxn_drawn", {}).get(sl_["part"], ())
+                    for e_ in sl_["elems"]:
+                        if e_["tag"] == "sp" and not e_["depth"] and e_["id"] in ids_:
+                            e_["cxn_drawn"] = True
             except Exception as ex:
                 rep.add("warn", "Scan", "the PPTX could not be analysed in full (%s)" % first_line(ex))
                 rep.add("info", "Scan", "details: " + _trace_tail(), quiet=True)
@@ -6286,11 +8806,16 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
             return ps, pr
 
         pslides, pairs = scan_and_pair()
-        layout_custom = {}
-        if any(o["kind"] in ("text", "shape") for sl in oslides for o in sl["elems"]):
+        layout_custom, layout_routes, layout_bullets, para_lines, para_colors = {}, {}, {}, {}, {}
+        if any(o["kind"] in ("text", "shape", "table") for sl in oslides for o in sl["elems"]):
             try:                           # sizes of auto-growing boxes as Impress shows them
                 sz = doc.slide_size()
-                layout_boxes, layout_custom = odp_layout_boxes(lo, odp_path, work, sz[0] if sz else None)
+                layout_boxes, layout_custom, layout_routes, layout_bullets, layout_lines, layout_colors = \
+                    odp_layout_boxes(lo, odp_path, work, sz[0] if sz else None)
+                para_lines = {ps_["part"]: layout_lines.get(os_["name"]) or {}
+                              for os_, ps_ in zip(oslides, pslides)}
+                para_colors = {ps_["part"]: layout_colors.get(os_["name"]) or {}
+                               for os_, ps_ in zip(oslides, pslides)}
                 apply_layout_boxes(doc, oslides, layout_boxes, rep)
             except Exception as ex:
                 rep.add("info", "Text boxes", "the laid-out size of auto-growing text boxes could not be read "
@@ -6317,33 +8842,45 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
                         "the rest of the conversion is unaffected" % first_line(ex))
                 rep.add("info", label, "details: " + _trace_tail(), quiet=True)
 
-        safe("Fonts", fix_fonts, pkg, doc, rep, not opts.no_font_embedding, loc)
+        safe("Bullets", fix_bullet_fonts, pkg, doc, pairs, rep, not opts.no_font_embedding, loc)
+        safe("Fonts", fix_fonts, pkg, doc, rep, not opts.no_font_embedding, loc)  # embeds OpenSymbol too
+        safe("Bullets", finish_bullet_fonts, pkg, rep)
         safe("Names", fix_names, pkg, pairs, rep)
+        safe("Slide size", fix_slide_size, pkg, doc, rep)
         safe("Footers", fix_footers, pkg, doc, oslides, rep)
+        safe("Footers", fix_footer_props, pkg)    # so that the text-layout repair can place their text exactly
         safe("Tables", fix_table_merged_text, pkg, rep)
         safe("Tables", fix_table_anchor, pkg, rep)
+        safe("Tables", fix_cell_padding, pkg, doc, pairs, rep)
         safe("Paragraphs", fix_paragraph_props, pkg, doc, pairs, rep)
-        safe("Text", fix_text_layout, pkg, loc, rep)
+        safe("Text", fix_letter_spacing, pkg, doc, rep)
+        safe("Text", fix_text_layout, pkg, loc, rep, False, para_lines)
         safe("Equations", fix_math, pkg, doc, oslides, pairs, rep, odp_pdf, work)
         safe("Text boxes", fix_autogrow, pkg, doc, pairs, rep)
         safe("Text wrap", fix_text_wrap, pkg, pairs, rep)
         safe("Links", fix_hyperlink_color, pkg, rep, doc, pairs)
+        safe("Text", fix_auto_text_color, pkg, para_colors, rep)
         safe("Autofit", note_autofit, pkg, rep)
         safe("Charts", fix_charts, pkg, rep)
         safe("Charts", fix_chart_styles, pkg, rep)
         safe("Pictures", fix_pictures, pkg, doc, pairs, rep)
         safe("Pictures", fix_tile_fills, pkg, doc, pairs, rep)
         safe("Colours", fix_theme_colors, pkg, doc, pairs, rep)
+        safe("Shapes", fix_mirrored_shapes, pkg, pairs, rep)
         safe("Shapes", fix_shape_geometry, pkg, pairs, rep)
         safe("Shapes", fix_undrawn_shapes, pkg, doc, oslides, pairs, layout_custom, rep)
+        safe("Shapes", fix_preset_outlines, pkg, pairs, rep, lo.cmd)
+        safe("Shapes", fix_shape_text_area, pkg, pairs, rep, lo.cmd)
         safe("Images", fix_linked_images, pkg, doc, rep)
         safe("Media", fix_media, pkg, doc, oslides, pairs, rep, work)
         safe("Animations", fix_animations, pkg, doc, oslides, pairs, rep)
         safe("Tables", fix_table_grid, pkg, pairs, rep)
         safe("Geometry", fix_geometry, pkg, pairs, rep)
+        safe("Connector", fix_connectors, pkg, pairs, rep, lo.cmd, oslides, layout_routes)
+        safe("Arrows", fix_arrowheads, pkg, doc, pairs, rep)      # after the connectors are turned
         # Visual reference: everything except the table line model, which LibreOffice ignores
         check_parts, check_order = dict(pkg.parts), list(pkg.order)
-        safe("Tables", fix_text_layout, pkg, loc, rep, True)
+        safe("Tables", fix_text_layout, pkg, loc, rep, True, para_lines)
         safe("Package", fix_content_types, pkg, rep)
         table_comp = getattr(pkg, "_layout_stats", {}).get("tables", 0) > 0
 
@@ -6362,8 +8899,9 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
 
         # ---- the three checks, on the file as written -------------------
         gap_corr, lifted = getattr(pkg, "gap_corr", {}), getattr(pkg, "lifted", {})
+        arrow_marks, cxn_drawn = getattr(pkg, "arrow_marks", {}), getattr(pkg, "cxn_drawn", {})
         pkg = Package(tmp_out)
-        pkg.gap_corr, pkg.lifted = gap_corr, lifted
+        pkg.gap_corr, pkg.lifted, pkg.cxn_drawn = gap_corr, lifted, cxn_drawn
         pslides, pairs = scan_and_pair()
         c1 = guarded("CHECK 1", check_content, doc, oslides, pkg, pslides, pairs, rep)
         c2 = guarded("CHECK 2", check_geometry, pairs, rep, lifted)
@@ -6431,6 +8969,26 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
                                   max(g_[1] + g_[3], pg_[1] + pg_[3]) - min(g_[1], pg_[1]))
                         explain.setdefault(pmap[si_], []).append(
                             ((g_[0] / size[0], g_[1] / size[1], g_[2] / size[0], g_[3] / size[1]), kind_))
+                for si_, boxes_ in arrow_marks.items():   # arrowheads PowerPoint cannot size exactly
+                    if si_ in pmap:
+                        for x_, y_, w_, h_ in boxes_:
+                            explain.setdefault(pmap[si_], []).append(
+                                ((x_ / size[0], y_ / size[1], w_ / size[0], h_ / size[1]), "arrowhead"))
+                # bullet symbols: Impress centres them on their line, LibreOffice's PPTX reader on PowerPoint's
+                # taller line, PowerPoint itself sets them on the baseline; no PPTX setting moves a bullet up
+                # or down by itself.  Only up-and-down play is allowed: a bullet out of place sideways (wrong
+                # indent) is still caught.  The overlay adds 4-5 pixels (0.7 mm) around every area itself.
+                pad_ = 0.68 * 36000
+                for si_, sl_ in enumerate(oslides):
+                    if si_ not in pmap:
+                        continue
+                    for (x0_, y0_, x1_, y1_), fs_ in layout_bullets.get(sl_["name"], ()):
+                        cx_ = (x0_ + x1_) / 2.0
+                        x0_, x1_ = min(cx_, x0_ + pad_), max(cx_, x1_ - pad_)
+                        dy_ = max(0.0, 0.15 * fs_ + 0.2 * 36000 - pad_)
+                        y0_, y1_ = y0_ - dy_, y1_ + dy_
+                        explain.setdefault(pmap[si_], []).append(
+                            ((x0_ / size[0], y0_ / size[1], (x1_ - x0_) / size[0], (y1_ - y0_) / size[1]), "bullet"))
             guarded("CHECK 3", check_visual, lo, odp_path, visual_src, work, rep, odp_pdf, skip, explain, alt_src)
         ok = c1 is not False and c2 is not False
     except Exception as ex:

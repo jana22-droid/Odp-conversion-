@@ -8,7 +8,9 @@ repairs what that export gets wrong and checks the result three ways:
   hyperlinks, footers, transitions and every animation effect, compared one by one.
 * **CHECK 2, position and size.** Every object is checked against the .odp, to within 0.1 mm.
 * **CHECK 3, picture.** Each slide is drawn from the .odp and from the .pptx, and the two
-  pictures are compared.
+  pictures are compared: first for anything moved by more than 0.5 mm, then laid on top of each
+  other at 150 dpi, where nothing may be drawn more than one pixel (0.17 mm) away from where
+  Impress draws it.
 
 Everything stays editable; nothing is turned into a picture. Each converted file gets a plain-language
 report (`<name>_conversion_report.txt`) next to it.
@@ -49,9 +51,19 @@ The .pptx is written in every case.
 * There is no "LibreOffice 8". After 7.6 the version numbers became year-based (24.2, 24.8,
   25.2 …). The script works with whatever LibreOffice is installed.
 * PowerPoint always underlines hyperlinks; Impress does not.
+* PowerPoint has no "automatic" text colour. Such text gets the colour Impress shows it in (for
+  example white on a dark box or a dark slide background), so it stays readable in PowerPoint.
+* PowerPoint has nine arrowhead sizes, set in steps of the line width. The nearest one is used and
+  the report says how far off the largest one is.
+* Connectors keep their glue where PowerPoint has a matching connection point. A connector with a
+  slanted or curved middle part (PowerPoint has no such connector) becomes a line along exactly the
+  same route; it no longer follows its shapes when they are moved.
+* Impress centres a bullet symbol on its line; PowerPoint is reported to set it on the baseline of
+  the text. No PowerPoint setting moves a bullet up or down on its own, so small bullets may sit a
+  little lower in PowerPoint. Please look at one slide with bullets in PowerPoint.
 * LibreOffice's "physics" animations (fall, shoot …) have no PowerPoint equivalent. The report
   names them so you can choose another effect.
 * Equations become PowerPoint equations. If you open the .pptx in Impress again, they show as
   pictures.
 
-Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.0.md`.
+Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.1.md`.
