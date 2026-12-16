@@ -6,7 +6,9 @@ repairs what that export gets wrong and checks the result three ways:
 
 * **CHECK 1, content.** Text, spacing, bullets, pictures, tables, charts, equations, notes,
   hyperlinks, footers, transitions and every animation effect, compared one by one.
-* **CHECK 2, position and size.** Every object is checked against the .odp, to within 0.1 mm.
+* **CHECK 2, position and size.** Every object is checked against the .odp, to within 0.01 mm (the
+  smallest step an .odp stores): where its corners are, so position, size, turn and mirror together.
+  Lines, polygons and curves are checked point by point against Impress's own drawing.
 * **CHECK 3, picture.** Each slide is drawn from the .odp and from the .pptx, and the two
   pictures are compared: first for anything moved by more than 0.5 mm, then laid on top of each
   other at 150 dpi, where nothing may be drawn more than one pixel (0.17 mm) away from where
@@ -46,6 +48,12 @@ The .pptx is written in every case.
 
 ## Good to know
 
+* Install the fonts your talk uses on the Linux PC before converting (for example
+  `sudo apt install fonts-sil-abyssinica fonts-linuxlibertine python3-fonttools`). A font that is
+  missing there is replaced by another one in Impress's own layout, so the sizes of text boxes and
+  the line breaks change, and it cannot be embedded for PowerPoint either. The report names every
+  missing font. A font whose licence allows only read-only embedding is not embedded (PowerPoint
+  would lock editing); the report names it too.
 * Use the same LibreOffice version that the talk was made with, if you can. When a file was saved
   by a newer LibreOffice, the report says so.
 * There is no "LibreOffice 8". After 7.6 the version numbers became year-based (24.2, 24.8,
@@ -70,4 +78,4 @@ The .pptx is written in every case.
   Impress's formula fonts, so a formula can be slightly wider or narrower. If you open the .pptx in
   Impress again, equations show as pictures.
 
-Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.2.md`.
+Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.3.md`.

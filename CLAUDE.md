@@ -17,7 +17,8 @@ things around. Requirements, in priority order:
 
 1. **Nothing lost, nothing moved.** Every text box, picture, table, chart, equation, GIF (all
    frames), video/sound, speaker note, hyperlink, font, slide transition and **every animation**
-   must arrive in the PPTX; positions and sizes must match the ODP to well under 0.1 mm; text must
+   must arrive in the PPTX; positions and sizes must match the ODP to 0.01 mm (user's rule since
+   v2.3; 0.01 mm is the smallest step an ODP stores); text must
    wrap and break into lines exactly as in Impress. Pictures byte-for-byte where possible.
 2. **Fully editable in PowerPoint** (and still correct when reopened in Impress). Never flatten
    slides or text to images.
@@ -52,13 +53,14 @@ things around. Requirements, in priority order:
    Text(letter spacing) → Text(line model) → Equations → Text boxes → Text wrap → Links →
    Text(auto colour) → Autofit → Charts → Charts(styles) → Pictures → Pictures(tile fills) → Colours →
    Shapes(mirrored) → Shapes(geometry) → Shapes(undrawn) → Shapes(preset outlines) →
-   Shapes(text area) → Images(linked) → Media → Animations → Tables(grid) → Geometry → Connector →
+   Shapes(text area) → Images(linked) → Media → Animations → Tables(grid) → Geometry →
+   Shapes(drawn outlines) → Connector →
    Arrows → (snapshot for the visual check) → Tables(line model) → Package(content types).
 4. Integrity test (package reopens), publish final file (fallback to raw export if broken).
 5. Checks (each `guarded`): **CHECK 1** content (text, paragraph spacing/indents, bullets and
    numbering per paragraph, pictures byte-identical, GIF frames, tables/cells, charts, equations,
    notes, every animation effect, transitions, footer fields, hyperlink targets), **CHECK 2**
-   geometry (0.1 mm), **CHECK 3** visual: (a) LibreOffice renders ODP and PPTX → pdftoppm 50 DPI →
+   geometry (0.01 mm, `GEOM_TOLERANCE_EMU` = 360; see "CHECK 2" below), **CHECK 3** visual: (a) LibreOffice renders ODP and PPTX → pdftoppm 50 DPI →
    1-pixel-shift-tolerant diff, warn above 0.3 % of pixels per slide; (b) the **overlay** ("can the
    two slides be laid on top of each other", needs numpy): 150 DPI, every pixel must have a match of
    nearly the same brightness within one pixel (0.17 mm) in the other picture; 24-px tiles with ≥ 6
@@ -100,12 +102,46 @@ things around. Requirements, in priority order:
   In rows only as tall as their text the difference made rows grow and the table drift (0.3 mm on
   seminar61 slide 28) → the ODP's values are written into every cell before the line model.
 * **Names** (`fix_names`): 6.4 drops object names → restored (PowerPoint's selection/animation pane).
+  Report lines name unnamed objects by kind, first words and position (`elem_label`, `_page_objects`).
+* **CHECK 2** (`check_geometry`, 0.01 mm): compares where the object's four corners land
+  (`placed_corners`: rotation clockwise in y-down coordinates; mirror *before* the turn for pictures
+  - `style:mirror`, like a PowerPoint flip - and *after* it for custom shapes - enhanced-geometry
+  `mirror-*`, LibreOffice's rule: ODP rotate 90° + mirror-vertical ≡ PPTX rot 90° + flipV). Impress
+  turns "flip vertical" of rect/ellipse/polygon/picture into rotate(180°) (+ `style:mirror` for
+  pictures). LibreOffice writes turned or flipped polygons/polylines/beziers with the turn baked into
+  the points (bounding box, rot 0) - v2.2 called that "20 mm / 90° off" (the user's 14.15 mm). Those
+  are compared point by point (`pptx_drawing_points` vs Impress's SVG drawing, `drawing_apart`; with
+  arrowheads the ODP points, `odp_drawing_points`). Lines by their end points. A failure whose corner
+  *sets* agree is reported as "turned or mirrored differently". Objects inside turned groups:
+  checked visually only. Negative test `tests/geom_negative.py ODP PPTX` (transform_lo24 converted by
+  24.2): flipV dropped, rect turned 180° more, polygon point +0.05 mm, picture flipH dropped, text box
+  moved 0.02 mm - each must be caught.
+* **Impress draws draw:polygon/polyline/path one 0.01 mm step larger** than the stored svg:width/
+  height (the viewBox maps onto stored + 0.01 mm; measured on all four versions with a hand-edited
+  file). 6.4 exports a polyline as `w="9001"` (correct); v2.2's `fix_geometry` shrank it to the stored
+  value (0.02 mm short) → `fix_geometry` skips polygons/polylines/paths that have an Impress drawing;
+  `fix_drawn_outlines` fits their points (per-axis scale + shift, least squares, residual ≤ 0.005 mm,
+  move ≤ 1 mm) onto the points Impress draws when the export is off by more than 0.01 mm.
+* Mirrored custom shapes: Impress's own integer rounding moves them up to 0.02-0.03 mm between the
+  stored box, the export and the drawing (size unchanged); `fix_geometry` puts the stored box back.
 * **Footers** (`fix_footers`): 6.4 drops slide footer/date/number placeholders → re-added from the
   layout/master. All versions write them last (on top); Impress draws master objects *behind* the
   slide → moved to the front of `spTree` (`_footers_to_back`). `fix_footer_props` writes their inherited
   size/font/margins onto the slide so the line model can place their text.
 * **Auto-growing text boxes** (`apply_layout_boxes`): true laid-out size from the SVG export;
-  `fix_geometry` leaves boxes alone whose laid-out size is unknown.
+  `fix_geometry` leaves boxes alone whose laid-out size is unknown. `odp_grows`: a text box or custom
+  shape with no `draw:auto-grow-height` anywhere in its style chain *grows* (default true; measured
+  on 6.4/7.3/24.2/26.8: stored 1 cm high, drawn and exported at its text height) - v2.2 read "absent"
+  as "does not grow" and put such boxes back to their stale stored size (16-33 mm on the transform
+  deck). Three readings, a size is taken only when two agree: the SVG BoundingBox (= drawing ± half
+  the line, counted inclusively: one 0.01 mm step more; a borderless text frame gives (x, y, w+1,
+  h+1) exactly), LibreOffice's PPTX export (writes the box as laid out on opening), and
+  `odp_relaid_geoms` (the ODP saved once more by the same LibreOffice, ~1.7 s for 61 slides) - the
+  last one for drawings that reach beyond the box (callout tails: 26.8 lays seminar callouts saved by
+  24.2 out 0.02 mm taller; its re-saved ODP and its export agree). Export size = stored size →
+  `layout_ok` (stored box holds; the BoundingBox of a callout includes its tail and once moved
+  callouts 25 mm). Shapes without text are skipped. Quarter/half turns are measured via the turned
+  extent.
 * **Undrawn shapes** (`fix_undrawn_shapes`): type-only custom shapes Impress draws nothing for
   (e.g. "frame") get an empty geometry instead of a guessed outline.
 * **Paragraph properties** (`fix_paragraph_props`): LO 7.3 drops spacing/indents → filled from ODP.
@@ -169,7 +205,7 @@ things around. Requirements, in priority order:
 * **Arrowheads** (`fix_arrowheads`): the export always writes `w/len="med"`. PowerPoint sizes heads
   as factor × max(line width, 2 pt), factors sm 2 / med 3 / lg 5 (open "arrow" +0.5); Impress scales
   the marker outline to `draw:marker-end-width`. The nearest of the nine sizes is written. Where even
-  that is > 0.1 mm off, the shape is redrawn exactly as Impress draws it (SVG export: per
+  that is > 0.01 mm off, the shape is redrawn exactly as Impress draws it (SVG export: per
   `_DRAWN_FAMILY` group one `fill="none"` stroke path, shortened under the heads, then one filled path
   per head) as one custGeom: stroke path `fill="none"`, head paths `stroke="0"`, shape fill = the
   line's solidFill, `a:ln` kept (width, dashes, alpha, join) minus head/tailEnd; same id/name; a
@@ -180,7 +216,7 @@ things around. Requirements, in priority order:
   heads one colour, nothing else drawn, groups untransformed, no text. CHECK 2 measures such a shape
   by its old box (`pkg.exact_arrows`). 6.4 draws transparency through an SVG mask (ignored). Arcs:
   every version writes marker-end as `tailEnd` (v2.1 swapped them - wrong). Heads left at a nearest
-  size and still > 0.1 mm off are marked for CHECK 3 (`pkg.arrow_marks`).
+  size and still > 0.01 mm off are marked for CHECK 3 (`pkg.arrow_marks`).
 * **Bullet symbols**: `fix_bullet_fonts`/`finish_bullet_fonts` put Impress's OpenSymbol characters
   back (font embedded) instead of LibreOffice's Wingdings/Symbol stand-ins. Vertical position: Impress
   centres a symbol bullet on its line (editeng `outliner.cxx`, `ImpCalcBulletArea`), LibreOffice's PPTX
@@ -224,7 +260,11 @@ things around. Requirements, in priority order:
   red, transparent, curly/Bézier, polyline, arc, grouped), `make_equation_deck.py` (ten chemistry
   formulas at the size Impress gives them, one enlarged, one on a coloured panel). Note: the formula
   frames of `seminar61_lo64/lo73` are 367 cm wide (a headless-generation quirk of those two decks);
-  use `equations_lo*.odp` and `deck1.odp` for equations.
+  use `equations_lo*.odp` and `deck1.odp` for equations. `make_transform_deck.py` (rectangle,
+  ellipse, arrow with text, brace, triangle, text box, polygon, polyline, Bézier curve and picture,
+  each turned 90°/270°/180°, flipped up-down / left-right (Impress's own Flip commands) and turned +
+  flipped; slide 7: auto-growing text boxes with a stale stored height, one without any grow
+  setting, turned auto-growing labels, a custom shape with text).
   Run the edge-case deck in place (`tests/my talks/edge cases deck.odp`; it links `../assets/grid.png`).
 * **Validation**: `tests/validate.sh OUT` = `package_check.py` (content types, relationships, ids,
   well-formed XML) + `ooxml_check/` (Open XML SDK 3.5.1, Office 365 rules; needs the .NET 8 SDK) +
@@ -234,17 +274,24 @@ things around. Requirements, in priority order:
 * Python 3.8 must keep working (`py64 -m py_compile conversion_ppt.py`); also test with numpy and
   fontTools absent (pure-Python diff path, no CFF conversion).
 
-## 4. Current status (v2.2)
+## 4. Current status (v2.3)
 
-Regression: 36 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.2.md`
-(v2.2: exact arrowheads, equations at Impress's drawn size and ink centre, equations repaired under
-26.8, arc arrowheads; v2.1 results in `docs/results_v2.1.md`).
+Regression: 38 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.3.md`
+(v2.3: CHECK 2 at 0.01 mm measuring corners/points, turn and mirror; auto-growing boxes without a grow
+setting no longer shrunk to their stale size; 6.4 lines no longer 0.02 mm short; re-saved ODP as a
+third reading of laid-out boxes; unnamed objects named in the report; answers the report of the
+user's own 46-slide deck converted by v2.2 with LibreOffice 24.2). v2.2 results in `docs/results_v2.2.md`: exact
+arrowheads, equations at Impress's drawn size and ink centre).
 All outputs pass the package rules, the Open XML SDK (0 errors) and the XSD schemas.
 Error paths tested: missing / empty / corrupt / password-protected file, wrong extension, unicode
 and spaces in names, read-only output folder, existing protected output, no LibreOffice, no
 pdftoppm, no numpy/fontTools, interactive prompt, folder with good and broken files.
 
 Known items (report them honestly):
+* CHECK 2 compares with the ODP to 0.01 mm. Impress itself rounds mirrored custom shapes by up to
+  0.02-0.03 mm between stored box, export and drawing (size unchanged); the PPTX gets the stored box.
+* Fonts missing on the converting PC (user: Abyssinica SIL, Linux Libertine O) are reported; a font
+  whose fsType allows only read-only embedding (user: "Standard Symbols PS") is not embedded.
 * LibreOffice "physics" animations (fall, shoot …) have no PowerPoint equivalent → CHECK 1 ✖ with
   advice to pick another effect.
 * A deck saved by a *newer* LibreOffice and converted with an *older* one: the older Impress may
@@ -270,7 +317,13 @@ Known items (report them honestly):
 
 ## 5. TODO (in order)
 
-1. Ask the user to run v2.2 on the real "STUDENT SEMINAR.odp" and paste the report; fix what it shows.
+1. Ask the user to run v2.3 on their real decks (the 46-slide deck of the v2.2 report, "STUDENT
+   SEMINAR.odp") and paste the reports, or share the .odp files; fix what they show. The v2.2 report had 19 text
+   boxes 0.11-4.06 mm off and CHECK 3 warnings on many slides - matched by the v2.2 auto-grow bug
+   in the test decks, not yet proven on the real file. Its info line "boxes with a visible
+   outline/fill have no top margin ... up to 0.51 mm left" is a real remaining offset (first line
+   lower in PowerPoint in framed boxes without top inset; a negative inset or a first-paragraph
+   line-spacing trick would need checking in real PowerPoint).
    (`docs/user_report_STUDENT_SEMINAR_LO7.3.txt` is from an older build: a crash "list index out of
    range" and merged-cell text on slide 50 - both fixed by v1.9; `tests/decks/seminar61_lo*.odp`
    imitate that deck.)

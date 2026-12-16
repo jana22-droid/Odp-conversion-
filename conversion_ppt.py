@@ -31,7 +31,7 @@ What this script does for every .odp (or .fodp) file:
        CHECK 1 content  - slides, every text block, paragraph spacing/indents,
                           pictures, table cells, chart data points, equations,
                           speaker notes, animation effects, hidden slides
-       CHECK 2 geometry - position / size / rotation of every element (0.1 mm)
+       CHECK 2 geometry - position / size / turn / mirror of every element (0.01 mm)
        CHECK 3 visual   - ODP and PPTX rendered by LibreOffice and compared
                           pixel by pixel (shifts above ~0.5 mm are reported)
 
@@ -80,7 +80,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "2.2"
+__version__ = "2.3"
 
 # --------------------------------------------------------------------------- #
 #  Constants
@@ -127,7 +127,7 @@ IMAGE_CT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif"
 CLSID_MATH = "078b7aba-54fc-457f-8551-6147e776a997"
 CLSID_CHART = "12dcae26-281f-416f-a234-c3086127382e"
 
-GEOM_TOLERANCE_EMU = 3600          # 0.1 mm
+GEOM_TOLERANCE_EMU = 360           # 0.01 mm: the finest step an ODP stores
 GEOM_FIX_MAX_EMU = 360000 * 5      # never "fix" by more than 5 cm (would mean a mis-pairing)
 VISUAL_DPI = 50
 VISUAL_PIXEL_THRESHOLD = 48        # 0..255 difference that counts as "changed"
@@ -616,6 +616,196 @@ def odp_geometry(el):
     return (x, y, w, h, 0.0)
 
 
+def odp_mirror(doc: OdpDoc, el):
+    """How Impress mirrors an object: (left-right, up-down, order).  order 'slide': a custom shape is
+    turned first and then mirrored on the slide (LibreOffice's own rule, which is why its export
+    writes the turn the other way round where a single mirror is set); 'local': a picture is mirrored
+    inside its frame and then turned, as a PowerPoint flip is.  Other objects have no mirror setting:
+    Impress stores their mirror in the drawing itself or as a half turn."""
+    if el.tag == q("draw", "custom-shape"):
+        eg = el.find(q("draw", "enhanced-geometry"))
+        if eg is None:
+            return (False, False, "slide")
+        return (ga(eg, "draw", "mirror-horizontal") == "true", ga(eg, "draw", "mirror-vertical") == "true", "slide")
+    if el.tag == q("draw", "frame") and el.find(q("draw", "image")) is not None:
+        words = (doc.shape_prop(el, "style", "mirror") or "none").lower().split()
+        return ("horizontal" in words, "vertical" in words, "local")
+    return (False, False, "local")
+
+
+def placed_corners(geom, mh=False, mv=False, order="local"):
+    """The four corners of an object's own box (top-left, top-right, bottom-right, bottom-left of its
+    drawing before any turn or mirror) where they land on the slide, EMU.  geom = (x, y, w, h,
+    clockwise turn in degrees) of the unturned box; mh/mv: mirrored left-right/up-down, before
+    ('local', as PowerPoint flips) or after ('slide') the turn.  Two objects with the same corners
+    in the same order are placed identically, whatever mix of turn and mirror each file uses."""
+    x, y, w, h, rot = geom
+    cx, cy = x + w / 2.0, y + h / 2.0
+    a = math.radians(rot)
+    ca, sa = math.cos(a), math.sin(a)
+    out = []
+    for ux, uy in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+        dx, dy = ux * w / 2.0, uy * h / 2.0
+        if order == "local":
+            dx, dy = (-dx if mh else dx), (-dy if mv else dy)
+        rx, ry = dx * ca - dy * sa, dx * sa + dy * ca
+        if order == "slide":
+            rx, ry = (-rx if mh else rx), (-ry if mv else ry)
+        out.append((cx + rx, cy + ry))
+    return out
+
+
+def odp_drawing_points(el):
+    """Every point (corners, ends and curve control points) of an ODP polygon, polyline or curve on the
+    slide, EMU, from its own drawing data and turn; None for anything else (arcs inside a path,
+    skewed or scaled objects)."""
+    tag = local(el.tag)
+    if tag not in ("polygon", "polyline", "path"):
+        return None
+    w, h = length_emu(ga(el, "svg", "width")), length_emu(ga(el, "svg", "height"))
+    try:
+        vb = [float(v) for v in (ga(el, "svg", "viewBox") or "").replace(",", " ").split()]
+        if tag == "path":
+            pts = [pt for _op, ps in _svg_path_segments(ga(el, "svg", "d", "")) for pt in ps]
+        else:
+            nums = [float(v) for v in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?",
+                                                  ga(el, "draw", "points", ""))]
+            pts = [(nums[k], nums[k + 1]) for k in range(0, len(nums) - 1, 2)]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    if w is None or h is None or len(vb) != 4 or not pts or len(pts) > 1500:
+        return None
+    a, tx, ty = 0.0, length_emu(ga(el, "svg", "x")) or 0.0, length_emu(ga(el, "svg", "y")) or 0.0
+    t = ga(el, "draw", "transform")
+    if t:
+        ops = parse_transform(t)
+        tx = ty = 0.0
+        for op, args in ops:
+            try:
+                if op == "rotate" and len(args) == 1:
+                    a += float(args[0])
+                elif op == "translate" and len(args) in (1, 2):
+                    tx += length_emu(args[0]) or 0.0
+                    ty += (length_emu(args[1]) or 0.0) if len(args) == 2 else 0.0
+                else:
+                    return None
+            except ValueError:
+                return None
+        if ops and ops[0][0] != "rotate" and any(op == "rotate" for op, _ in ops):
+            return None
+    ca, sa = math.cos(a), math.sin(a)
+    out = []
+    for px, py in pts:
+        lx = (px - vb[0]) * w / vb[2] if vb[2] else 0.0
+        ly = (py - vb[1]) * h / vb[3] if vb[3] else 0.0
+        out.append((lx * ca + ly * sa + tx, -lx * sa + ly * ca + ty))
+    return out
+
+
+def pptx_drawing_points(p):
+    """Every point of a PPTX shape's own drawing (custGeom of plain numbers) on the slide, EMU, with
+    its flips and turn; None for preset shapes and drawings with formulas or arcs."""
+    if p.get("tag") != "sp" or not p.get("geom") or p.get("turned_group"):
+        return None
+    sp = p["el"].find(q("p", "spPr"))
+    cg = sp.find(q("a", "custGeom")) if sp is not None else None
+    pl = cg.find(q("a", "pathLst")) if cg is not None else None
+    if pl is None:
+        return None
+    X, Y, W, H, rot = p["geom"]
+    fh, fv = p.get("flip", (False, False))
+    a = math.radians(rot)
+    ca, sa = math.cos(a), math.sin(a)
+    out = []
+    try:
+        for path in pl.findall(q("a", "path")):
+            pw, ph = float(path.get("w", "0")), float(path.get("h", "0"))
+            for step in path:
+                st = local(step.tag)
+                if st == "close":
+                    continue
+                if st not in ("moveTo", "lnTo", "cubicBezTo", "quadBezTo"):
+                    return None
+                for pt in step.findall(q("a", "pt")):
+                    px, py = float(int(pt.get("x"))), float(int(pt.get("y")))
+                    lx = px * W / pw if pw else px      # no path size: the numbers are EMU of the box
+                    ly = py * H / ph if ph else py
+                    lx, ly = (W - lx if fh else lx), (H - ly if fv else ly)
+                    dx, dy = lx - W / 2.0, ly - H / 2.0
+                    out.append((X + W / 2.0 + dx * ca - dy * sa, Y + H / 2.0 + dx * sa + dy * ca))
+    except (TypeError, ValueError):
+        return None
+    return out if 0 < len(out) <= 1500 else None
+
+
+def points_apart(A, B) -> float:
+    """How far apart two sets of points are: the largest distance (along x or y) from any point of
+    one set to the nearest point of the other."""
+    def one_way(P, Q):
+        worst = 0.0
+        for px, py in P:
+            best = min(max(abs(px - qx), abs(py - qy)) for qx, qy in Q)
+            worst = max(worst, best)
+        return worst
+    return max(one_way(A, B), one_way(B, A))
+
+
+def drawing_apart(svg_paths, pts):
+    """How far a PPTX drawing (points, EMU) is from Impress's (SVG paths, 1/100 mm): every PPTX point
+    must lie on a point Impress draws, and every point of at least one of Impress's paths (its outline:
+    the fill and the line are the same path, a shadow is a moved copy) on a PPTX point.  None when
+    Impress's drawing cannot be read."""
+    polys = []
+    for d in svg_paths:
+        try:
+            pl = [(x * 360.0, y * 360.0) for x, y in _svg_path_points(d)]
+        except (ValueError, IndexError):
+            return None
+        if pl:
+            polys.append(pl)
+    if not polys or sum(len(pl) for pl in polys) > 1500:
+        return None
+
+    def one_way(P, Q):
+        return max(min(max(abs(px - qx), abs(py - qy)) for qx, qy in Q) for px, py in P)
+    every = [pt for pl in polys for pt in pl]
+    return max(one_way(pts, every), min(one_way(pl, pts) for pl in polys))
+
+
+_KIND_WORD = {"text": "text box", "shape": "shape", "image": "picture", "table": "table", "chart": "chart",
+              "math": "equation", "line": "line", "media": "video/sound", "ole": "object", "frame": "frame",
+              "connector": "connector", "group": "group", "3d": "3D object"}
+_TAG_WORD = {"polygon": "polygon", "polyline": "polyline", "path": "curve", "rect": "rectangle",
+             "ellipse": "ellipse", "circle": "circle", "regular-polygon": "polygon"}
+
+
+def elem_label(o, p=None) -> str:
+    """How the report names an object: its name, or for an unnamed one what it is, its first words and
+    where it sits, so it can be found on the slide."""
+    nm = o.get("name") or (p or {}).get("name") or ""
+    if nm:
+        return "'%s'" % nm
+    el = o.get("el")
+    word = _KIND_WORD.get(o.get("kind"), o.get("kind") or "object")
+    if o.get("kind") == "shape" and el is not None:
+        word = _TAG_WORD.get(local(el.tag), word)
+        if el.tag == q("draw", "custom-shape"):
+            eg = el.find(q("draw", "enhanced-geometry"))
+            typ = ga(eg, "draw", "type", "") if eg is not None else ""
+            if typ and not typ.startswith(("ooxml-non-primitive", "non-primitive")):
+                word = "shape '%s'" % typ
+    if o.get("pclass") in ("title", "subtitle"):
+        word = o["pclass"]
+    t = " ".join((o.get("text") or "").split())
+    out = word
+    if t:
+        out += ' "%s"' % (t[:40] + ("..." if len(t) > 40 else ""))
+    g = o.get("geom")
+    if g:
+        out += " (%.1f cm from the left, %.1f cm from the top)" % (g[0] / 360000.0, g[1] / 360000.0)
+    return out
+
+
 def odp_kind(doc: OdpDoc, el):
     tag = local(el.tag)
     if tag == "g":
@@ -681,6 +871,10 @@ def scan_odp(doc: OdpDoc):
                 kind, extra = odp_kind(doc, el)
                 rec = {"el": el, "kind": kind, "name": ga(el, "draw", "name", "") or "",
                        "geom": odp_geometry(el) if kind != "group" else None,
+                       "mirror": odp_mirror(doc, el),
+                       "arrowheads": kind in ("shape", "line", "connector") and any(
+                           (doc.shape_prop(el, "draw", "marker-" + sd) or "").strip()
+                           for sd in ("start", "end")),
                        "pclass": ga(el, "presentation", "class"),
                        "placeholder": ga(el, "presentation", "placeholder") == "true",
                        "depth": depth, **extra}
@@ -909,6 +1103,18 @@ def pptx_text(container) -> str:
     return "\n".join(paras)
 
 
+def _xfrm_flips(el, tag):
+    """(flipH, flipV) of shape element el."""
+    if tag == "graphicFrame":
+        x = el.find(q("p", "xfrm"))
+    else:
+        sp = el.find(q("p", "grpSpPr" if tag == "grpSp" else "spPr"))
+        x = sp.find(q("a", "xfrm")) if sp is not None else None
+    if x is None:
+        return (False, False)
+    return (x.get("flipH") in ("1", "true"), x.get("flipV") in ("1", "true"))
+
+
 def _xfrm(el, tag):
     """(off, ext, rot, chOff, chExt) of shape element el."""
     if tag == "graphicFrame":
@@ -939,7 +1145,7 @@ def scan_pptx_slide(pkg: Package, part: str):
     tree = csld.find(q("p", "spTree")) if csld is not None else None
     ph_geom = placeholder_geometry(pkg, part)
 
-    def walk(container, tf, depth):
+    def walk(container, tf, depth, turned=False):
         for child in container:
             el = child
             if local(el.tag) == "AlternateContent":
@@ -960,7 +1166,8 @@ def scan_pptx_slide(pkg: Package, part: str):
             rec = {"tag": tag, "id": int(c.get("id", "0")) if c is not None else 0,
                    "name": c.get("name", "") if c is not None else "", "part": part,
                    "depth": depth, "el": el, "ph": ph is not None, "text": "", "math": False,
-                   "phtype": ph.get("type") if ph is not None else None}
+                   "phtype": ph.get("type") if ph is not None else None,
+                   "flip": _xfrm_flips(el, tag), "turned_group": turned}
             xf = _xfrm(el, tag)
             if xf is None and ph is not None:
                 xf = ph_geom.get((ph.get("type", "obj"), ph.get("idx", "")))
@@ -1010,9 +1217,9 @@ def scan_pptx_slide(pkg: Package, part: str):
                 ksy = cy / che[1] if che[1] else 1.0
                 sx, sy, tx, ty = tf
                 ntf = (sx * ksx, sy * ksy, sx * (ox - cho[0] * ksx) + tx, sy * (oy - cho[1] * ksy) + ty)
-                walk(el, ntf, depth + 1)
+                walk(el, ntf, depth + 1, turned or bool(xf[2] % 360.0) or any(rec["flip"]))
             elif tag == "grpSp":
-                walk(el, tf, depth + 1)
+                walk(el, tf, depth + 1, turned)
 
     if tree is not None:
         walk(tree, (1.0, 1.0, 0.0, 0.0), 0)
@@ -2603,7 +2810,7 @@ def fix_autogrow(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
         for o, p in slide_pairs:
             if o["kind"] != "text" or o["pclass"] or p["tag"] != "sp":
                 continue
-            if (doc.shape_prop(o["el"], "draw", "auto-grow-height") or "").lower() != "true":
+            if not odp_grows(doc, o["el"], "height"):
                 continue
             if (doc.shape_prop(o["el"], "style", "shrink-to-fit") or "").lower() == "true":
                 continue
@@ -2643,7 +2850,7 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
     'ellipse'): [how Impress draws each line, connector, curve or ellipse, in drawing order:
     {'stroke': [SVG path of the line, shortened under its arrowheads], 'heads': [SVG path of each
     arrowhead], 'color': (r, g, b) of the line, 'head_colors': [(r, g, b)], 'other': True if anything
-    else is drawn}]}}, {page name: [((x, y, w, h) EMU, size EMU of the main text or None) of each
+    else is drawn, 'paths': [every SVG path drawn for it, fill and shadow included]}]}}, {page name: [((x, y, w, h) EMU, size EMU of the main text or None) of each
     embedded object (formula, chart ...), in drawing order]}).
     Read from LibreOffice's SVG export, which formats the text first.  Needed because an
     auto-growing text box is stored with the size it had when the file was last saved (files
@@ -2713,12 +2920,13 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
         drw = {fam: [] for fam in set(_DRAWN_FAMILY.values())}
         for m in line_re.finditer(s, a, b):
             nxt = any_g.search(s, m.end(), b)
-            item = {"stroke": [], "heads": [], "color": None, "head_colors": [], "other": False}
+            item = {"stroke": [], "heads": [], "color": None, "head_colors": [], "other": False, "paths": []}
             seg = s[m.end():nxt.start() if nxt else b]
             # transparency is drawn through a mask (6.4: a grey rectangle): its definition is no part
             seg = re.sub(r"<defs\b.*?</defs>", "", re.sub(r"<mask\b.*?</mask>", "", seg, flags=re.S), flags=re.S)
             for pm in path_re.finditer(seg):
                 at = pm.group(1)
+                item["paths"].append(pm.group(2))
                 fm, sm_ = re.search(r'\bfill="([^"]*)"', at), re.search(r'\bstroke="([^"]*)"', at)
                 fill, stroke = (fm.group(1) if fm else ""), (sm_.group(1) if sm_ else "")
                 if fill == "none" and stroke not in ("", "none") and not item["heads"]:
@@ -2880,12 +3088,65 @@ def unescape_xml(v: str) -> str:
             .replace("&gt;", ">").replace("&amp;", "&"))
 
 
-def apply_layout_boxes(doc: OdpDoc, oslides, boxes, rep: Report):
+def odp_grows(doc: OdpDoc, el, which: str = "height") -> bool:
+    """Does Impress resize this object to its text ('height' or 'width')?  A text box or custom shape
+    whose file says nothing about it grows in height: Impress's default (measured the same on 6.4, 7.3,
+    24.2 and 26.8: such a box saved 1 cm high is drawn and exported at the height of its text)."""
+    v = doc.shape_prop(el, "draw", "auto-grow-" + which)
+    if v is not None:
+        return v.strip().lower() == "true"
+    if which != "height":
+        return False
+    return el.tag == q("draw", "custom-shape") or \
+        (el.tag == q("draw", "frame") and el.find(q("draw", "text-box")) is not None)
+
+
+def odp_relaid_geoms(lo, odp_path: str, workdir: str, oslides):
+    """{id(ODP element): (x, y, w, h, turn) EMU} as LibreOffice stores the object after opening the
+    file and laying it out again: the ODP saved once more by the same LibreOffice (a third reading of
+    the laid-out boxes, next to the SVG drawing and the PPTX export).  Only slides whose objects come
+    back as the same kinds in the same order are read; anything doubtful is left out."""
+    out = {}
+    path = lo.convert(odp_path, "odp", os.path.join(workdir, "relaid"), timeout=300)
+    doc2 = OdpDoc(path)
+    try:
+        slides2 = scan_odp(doc2)
+    finally:
+        doc2.zip.close()
+    if len(slides2) != len(oslides):
+        return out
+    for sl, sl2 in zip(oslides, slides2):
+        a, b = sl["elems"], sl2["elems"]
+        if len(a) != len(b) or any(o["el"].tag != o2["el"].tag or o["kind"] != o2["kind"] or o["depth"] != o2["depth"]
+                                   or (o["name"] and o2["name"] and o["name"] != o2["name"])
+                                   for o, o2 in zip(a, b)):
+            continue
+        for o, o2 in zip(a, b):
+            if o2.get("geom"):
+                out[id(o["el"])] = o2["geom"]
+    return out
+
+
+def apply_layout_boxes(doc: OdpDoc, oslides, boxes, rep: Report, pairs=None, relaid=None):
     """Give auto-growing text boxes the size Impress shows (see odp_layout_boxes).  Only a box
     that matches exactly one laid-out box - same width (or height) and the same anchored edge -
-    is changed, so a doubtful match never moves anything."""
+    is changed, so a doubtful match never moves anything.  The SVG export's bounding box is the
+    drawing's extent plus half the line on each side, counted inclusively (one 0.01 mm step more):
+    taken off again, a box without a line comes back exactly.  Boxes turned by a quarter, half or
+    three-quarter turn are measured through their turned extent.  pairs: the ODP elements paired with
+    LibreOffice's own export, which writes the box as it laid it out on opening - a second, independent
+    reading.  A size is only taken when both readings agree: a box without a line gets the drawing's
+    exact size, others the export's.  Where the drawing reaches beyond the box (a callout's tail),
+    relaid - the boxes of the ODP saved once more by the same LibreOffice (odp_relaid_geoms) - must
+    agree with the export instead."""
     tol = 3 * 360.0                                     # 0.03 mm: the SVG rounds to 0.01 mm
+    step = 360.0                                        # the SVG's inclusive count adds one 0.01 mm step
     changed = []
+    exported = {}
+    for slide_pairs in pairs or []:
+        for o_, p_ in slide_pairs:
+            if p_.get("geom") and not p_.get("turned_group"):
+                exported[id(o_["el"])] = p_["geom"]
 
     def close(a, b):
         return abs(a - b) <= tol
@@ -2902,36 +3163,71 @@ def apply_layout_boxes(doc: OdpDoc, oslides, boxes, rep: Report):
             continue
         for o in sl["elems"]:
             g = o.get("geom")
-            if o["kind"] not in ("text", "shape") or not g or min(g[4] % 360.0, 360.0 - g[4] % 360.0) > 0.01:
+            if o["kind"] not in ("text", "shape") or not g:
                 continue
-            gh = (doc.shape_prop(o["el"], "draw", "auto-grow-height") or "").lower() == "true"
-            gw = (doc.shape_prop(o["el"], "draw", "auto-grow-width") or "").lower() == "true"
+            quarter = round((g[4] % 360.0) / 90.0) % 4
+            if abs((g[4] % 360.0) - 90.0 * round((g[4] % 360.0) / 90.0)) > 0.01:
+                continue                                # turned at another angle: its extent is not its box
+            gh, gw = odp_grows(doc, o["el"], "height"), odp_grows(doc, o["el"], "width")
             if not (gh or gw) or (doc.shape_prop(o["el"], "style", "shrink-to-fit") or "").lower() == "true":
                 continue
+            if not (o.get("text") or "").strip() and not o.get("placeholder"):
+                continue                                # nothing to grow to: its stored size is what is drawn
             o["autogrow"] = True
             x, y, w, h = g[:4]
+            side = quarter % 2 == 1                     # a quarter turn: width and height swap on the slide
+            cx, cy = x + w / 2.0, y + h / 2.0
+            ew, eh = (h, w) if side else (w, h)         # the turned extent on the slide
+            ex, ey = cx - ew / 2.0, cy - eh / 2.0
+            egw, egh = (gh, gw) if side else (gw, gh)   # which extent grows
             hits = []
             for bx, by, bw, bh in cands:
-                # the box of an object with an outline includes half the line width on every side
-                infl = 0.0 if gw else x - bx
+                bw, bh = bw - step, bh - step
+                # a box with an outline is drawn half the line width larger on every side
+                infl = (ey - by) if egw and not egh else (0.0 if egw else ex - bx)
                 if not (-tol <= infl <= 72000):
                     continue
                 infl = max(infl, 0.0)
                 tx, ty, tw, th = bx + infl, by + infl, bw - 2 * infl, bh - 2 * infl
-                if axis_ok(x, w, tx, tw, gw) and axis_ok(y, h, ty, th, gh):
+                if axis_ok(ex, ew, tx, tw, egw) and axis_ok(ey, eh, ty, th, egh):
+                    if not egw:
+                        tx, tw = ex, ew                 # the axis that does not grow keeps its exact values
+                    if not egh:
+                        ty, th = ey, eh
                     hits.append((tx, ty, tw, th))
-            if len(hits) != 1:
+            ex_ = exported.get(id(o["el"]))
+            if ex_ is not None and abs(ex_[2] - w) <= 360.5 and abs(ex_[3] - h) <= 360.5:
+                o["layout_ok"] = True                   # laid out at its stored size: the stored box holds
                 continue
-            tx, ty, tw, th = hits[0]
-            d = max(abs(x - tx), abs(y - ty), abs(w - tw), abs(h - th))
+            found = None
+            if len(hits) == 1:
+                tx, ty, tw, th = hits[0]
+                nw, nh = (th, tw) if side else (tw, th)     # back to the unturned box
+                ncx, ncy = tx + tw / 2.0, ty + th / 2.0
+                nx, ny = ncx - nw / 2.0, ncy - nh / 2.0
+                if ex_ is not None and max(abs(nx - ex_[0]), abs(ny - ex_[1]), abs(nw - ex_[2]),
+                                           abs(nh - ex_[3])) <= tol:
+                    found = (nx, ny, nw, nh)
+                    if (doc.shape_prop(o["el"], "draw", "stroke") or "solid") != "none" or o["kind"] != "text":
+                        found = tuple(ex_[:4])          # a drawn line widens the drawing by a rounded amount
+            rl = (relaid or {}).get(id(o["el"]))
+            if found is None and ex_ is not None and rl is not None and \
+                    max(abs(rl[k] - ex_[k]) for k in range(4)) <= 360.5:
+                # the drawing reaches beyond the box (a callout's tail) or was not matched, but
+                # LibreOffice's export and its own re-saved file agree on the laid-out box
+                found = tuple(ex_[:4])
+            if found is None:
+                continue                                # the readings disagree: size not known
+            nx, ny, nw, nh = found
+            d = max(abs(x - nx), abs(y - ny), abs(w - nw), abs(h - nh))
             if d > GEOM_FIX_MAX_EMU:
                 continue
             o["layout_ok"] = True
             if d <= GEOM_TOLERANCE_EMU:
                 continue
             o["geom_stored"] = g
-            o["geom"] = (tx, ty, tw, th, g[4])
-            changed.append("slide %d '%s' (%s)" % (si + 1, o["name"] or o["kind"], mm(d)))
+            o["geom"] = (nx, ny, nw, nh, g[4])
+            changed.append("slide %d %s (%s)" % (si + 1, elem_label(o), mm(d)))
     if changed:
         rep.add("ok", "Text boxes", "%d auto-growing text box(es) were saved in the ODP with an outdated size; "
                 "Impress recalculates it when the file opens, and the PPTX now gets the size Impress shows: %s"
@@ -6094,17 +6390,11 @@ def _odp_path_ends(el):
     return at(pts[0]), at(pts[-1])
 
 
-def fix_arrowheads(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report, oslides=None, drawings=None):
-    """Arrowheads in the size Impress draws them.  PowerPoint has nine sizes, in steps of the line
-    width; the nearest one is written.  Where even the nearest one is visibly off (over 0.1 mm), a
-    line or connector is drawn exactly as Impress draws it instead (drawings: from odp_layout_boxes) -
-    the line and its arrowheads as one shape with the same id, name, colour, width and dashes - and
-    CHECK 2 measures it by its line (pkg.exact_arrows).  What is still off is noted for CHECK 3
-    (pkg.arrow_marks)."""
-    changed, worst, marks = 0, 0.0, {}
-    exact, exact_n, unglued, cxn_now = {}, 0, 0, {}
-    parts = pkg.slide_parts()
-    drawing_of = {}                                    # id(ODP element) -> how Impress draws it
+def odp_drawn_items(oslides, drawings):
+    """{id(ODP element): how Impress draws it} for the lines, connectors, curves, polygons and ellipses
+    of every slide (drawings: from odp_layout_boxes), matched in drawing order within each family -
+    only where the slide has exactly as many of them as the drawing (notes pages left out)."""
+    drawing_of = {}
     notes_tag = q("presentation", "notes")
     for sl in oslides or []:
         dr = (drawings or {}).get(sl["name"]) or {}
@@ -6124,6 +6414,20 @@ def fix_arrowheads(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report, oslid
             if items is not None and len(items) == len(els):
                 for el, it in zip(els, items):
                     drawing_of[id(el)] = it
+    return drawing_of
+
+
+def fix_arrowheads(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report, oslides=None, drawings=None):
+    """Arrowheads in the size Impress draws them.  PowerPoint has nine sizes, in steps of the line
+    width; the nearest one is written.  Where even the nearest one is off by more than 0.01 mm, a
+    line or connector is drawn exactly as Impress draws it instead (drawings: from odp_layout_boxes) -
+    the line and its arrowheads as one shape with the same id, name, colour, width and dashes - and
+    CHECK 2 measures it by its line (pkg.exact_arrows).  What is still off is noted for CHECK 3
+    (pkg.arrow_marks)."""
+    changed, worst, marks = 0, 0.0, {}
+    exact, exact_n, unglued, cxn_now = {}, 0, 0, {}
+    parts = pkg.slide_parts()
+    drawing_of = odp_drawn_items(oslides, drawings)    # id(ODP element) -> how Impress draws it
     for si, slide_pairs in enumerate(pairs_by_slide):
         if si >= len(parts):
             break
@@ -6181,7 +6485,7 @@ def fix_arrowheads(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report, oslid
                     new_blk = new_blk.replace(em.group(0), tag, 1)
                     changed += 1
                 off = max(abs((sw[1] + bump) * base - want_w), abs((sl[1] + bump) * base - want_l))
-                if off > 3600:                       # more than 0.1 mm off even at the nearest size
+                if off > GEOM_TOLERANCE_EMU + 0.5:   # more than 0.01 mm off even at the nearest size
                     far = max(far, off)
                     tip = None
                     if local(el.tag) == "connector" and not ga(el, "draw", "transform"):
@@ -6242,7 +6546,7 @@ def fix_arrowheads(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report, oslid
                     % unglued if unglued else ""))
     if worst:
         rep.add("info", "Arrows", "PowerPoint offers only nine arrowhead sizes, in steps of the line width: some "
-                "arrowheads are up to %.1f mm longer, shorter, wider or narrower than in Impress (the line itself "
+                "arrowheads are up to %.2f mm longer, shorter, wider or narrower than in Impress (the line itself "
                 "is in place)" % (worst / 36000.0))
 
 
@@ -6946,8 +7250,11 @@ def fix_table_grid(pkg: Package, pairs, rep: Report):
                 "the size Impress draws, so the table fills its frame in PowerPoint too" % n)
 
 
-def fix_geometry(pkg: Package, pairs_by_slide, rep: Report):
-    """Move/resize top-level elements that drifted by more than the tolerance."""
+def fix_geometry(pkg: Package, pairs_by_slide, rep: Report, drawn=None):
+    """Move/resize top-level elements that drifted by more than the tolerance.  Polygons, polylines and
+    curves whose drawing Impress's own is known for (drawn) are left to fix_drawn_outlines: Impress
+    draws them one 0.01 mm step larger than their stored size."""
+    drawn = drawn or {}
     moved = []
     for si, slide_pairs in enumerate(pairs_by_slide):
         for o, p in slide_pairs:
@@ -6959,10 +7266,15 @@ def fix_geometry(pkg: Package, pairs_by_slide, rep: Report):
                 og = (og[0], og[1] - lift, og[2], og[3] + lift, og[4])
             if p["tag"] not in ("sp", "pic", "graphicFrame") or o["name"] != p["name"]:
                 continue
+            if local(o["el"].tag) in ("polygon", "polyline", "path") and id(o["el"]) in drawn:
+                continue
             if abs(((og[4] - pg[4]) + 180) % 360 - 180) > 0.05:
                 continue                          # rotation differs: report only, never guess
             d = max(abs(og[i] - pg[i]) for i in range(4))
-            if d <= GEOM_TOLERANCE_EMU or d > GEOM_FIX_MAX_EMU:
+            # where the box's corners land (an edge moves by the change of position plus size)
+            d = max([d] + [max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+                           for a, b in zip(placed_corners(og), placed_corners(pg[:4] + (og[4],)))])
+            if d <= GEOM_TOLERANCE_EMU + 0.5 or d > GEOM_FIX_MAX_EMU:
                 continue
             if o["kind"] == "table":        # PowerPoint sizes table rows itself
                 continue
@@ -6986,9 +7298,96 @@ def fix_geometry(pkg: Package, pairs_by_slide, rep: Report):
                 continue
             blk = blk[:m.start(1)] + inner2 + blk[m.end(1):]
             pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
-            moved.append("slide %d '%s' (%s)" % (si + 1, o["name"] or p["name"], mm(d)))
+            moved.append("slide %d %s (%s)" % (si + 1, elem_label(o, p), mm(d)))
     if moved:
         rep.add("ok", "Geometry", "put back where the ODP has them: " + "; ".join(moved))
+
+
+def fix_drawn_outlines(pkg: Package, pairs_by_slide, rep: Report, drawn=None):
+    """A polygon, polyline or curve whose PPTX drawing is more than 0.01 mm from what Impress draws:
+    LibreOffice 6.4, for one, writes the drawing area one step larger than the points (path w="9001"
+    for a line 9000 long), so the line comes out 0.02 mm short.  Where the PPTX points (in order) are
+    Impress's drawn points under one plain scale and shift per axis (no turn, no flip), the box is set
+    so that every point lands exactly where Impress draws it (left at most 0.005 mm off)."""
+    drawn = drawn or {}
+    tol = GEOM_TOLERANCE_EMU + 0.5
+    done, worst = [], 0.0
+    for si, slide_pairs in enumerate(pairs_by_slide):
+        for o, p in slide_pairs:
+            el = o["el"]
+            if local(el.tag) not in ("polygon", "polyline", "path") or p["tag"] != "sp" or p["depth"] \
+                    or o["depth"] or o.get("arrowheads") or p.get("cxn_drawn"):
+                continue
+            item = drawn.get(id(el))
+            pg = p.get("geom")
+            if not item or not item.get("paths") or not pg or abs(pg[4] % 360.0) > 1e-6 or any(p.get("flip", ())):
+                continue
+            pp = pptx_drawing_points(p)
+            dd = drawing_apart(item["paths"], pp) if pp else None
+            if dd is None or dd <= tol:
+                continue
+            s = pkg.text(p["part"])
+            span = shape_span(s, p["id"], "sp")
+            if not span:
+                continue
+            blk = s[span[0]:span[1]]
+            paths = re.findall(r'<a:path\b([^>]*)>(.*?)</a:path>', blk, re.S)
+            dims = {(re.search(r'\bw="(\d+)"', at).group(1) if re.search(r'\bw="(\d+)"', at) else None,
+                     re.search(r'\bh="(\d+)"', at).group(1) if re.search(r'\bh="(\d+)"', at) else None)
+                    for at, _b in paths}
+            if len(dims) != 1 or None in list(dims)[0]:
+                continue
+            pw, ph = (float(v) for v in list(dims)[0])
+            U = [(float(x), float(y)) for _at, body in paths
+                 for x, y in re.findall(r'<a:pt x="(-?\d+)" y="(-?\d+)"/>', body)]
+
+            def clean(pts):
+                out = []
+                for pt in pts:
+                    if not out or max(abs(pt[0] - out[-1][0]), abs(pt[1] - out[-1][1])) > 1e-6:
+                        out.append(pt)
+                if len(out) > 2 and max(abs(out[0][0] - out[-1][0]), abs(out[0][1] - out[-1][1])) <= 1e-6:
+                    out.pop()
+                return out
+            U = clean(U)
+            best = None
+            for dpath in item["paths"]:
+                try:
+                    D = clean([(x * 360.0, y * 360.0) for x, y in _svg_path_points(dpath)])
+                except (ValueError, IndexError):
+                    continue
+                if len(D) == len(U) and len(U) >= 2:
+                    best = D
+                    break
+            if best is None or pw <= 0 or ph <= 0:
+                continue
+
+            def fit(us, ds, cur):
+                n = float(len(us))
+                mu, md = sum(us) / n, sum(ds) / n
+                var = sum((u - mu) ** 2 for u in us)
+                b = sum((u - mu) * (d_ - md) for u, d_ in zip(us, ds)) / var if var > 1e-9 else cur
+                return md - b * mu, b
+            ax, bx = fit([u[0] for u in U], [d_[0] for d_ in best], pg[2] / pw)
+            ay, by = fit([u[1] for u in U], [d_[1] for d_ in best], pg[3] / ph)
+            if bx < 0 or by < 0:
+                continue
+            res = max(max(abs(ax + bx * u[0] - d_[0]), abs(ay + by * u[1] - d_[1])) for u, d_ in zip(U, best))
+            nx, ny, nw, nh = round(ax), round(ay), round(bx * pw), round(by * ph)
+            move = max(abs(nx - pg[0]), abs(ny - pg[1]), abs(nw - pg[2]), abs(nh - pg[3]))
+            if res > 180 or move > 36000:
+                continue
+            xf = re.search(r'<a:off x="-?\d+" y="-?\d+"\s*/>\s*<a:ext cx="\d+" cy="\d+"\s*/>', blk)
+            if not xf:
+                continue
+            blk = blk[:xf.start()] + '<a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/>' % (nx, ny, nw, nh) + blk[xf.end():]
+            pkg.set_text(p["part"], s[:span[0]] + blk + s[span[1]:])
+            p["geom"] = (float(nx), float(ny), float(nw), float(nh), pg[4])
+            done.append("slide %d %s (%s)" % (si + 1, elem_label(o, p), mm(dd)))
+            worst = max(worst, dd)
+    if done:
+        rep.add("ok", "Shapes", "%d polygon(s)/polyline(s)/curve(s) now drawn on exactly the points Impress draws "
+                "(LibreOffice's export was off by up to %s): %s" % (len(done), mm(worst), "; ".join(done)))
 
 
 # --------------------------------------------------------------------------- #
@@ -8636,52 +9035,123 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
     return not problems
 
 
-def check_geometry(pairs_by_slide, rep: Report, lifted=None, exact_arrows=None):
-    """Every element's box against the ODP.  exact_arrows: {(part, id): (x, y, w, h)} of lines that are
-    now drawn exactly as Impress draws them, heads included (fix_arrowheads): their box holds the heads
-    as well, so the line is measured by the box it had, whose ends the drawing was checked against."""
+def check_geometry(pairs_by_slide, rep: Report, lifted=None, exact_arrows=None, drawn=None):
+    """Every element against the ODP: where the four corners of its own box land on the slide (so
+    position, size, turn and mirror are measured together, whichever mix of turn and mirror each file
+    uses for the same placement), for a line its two ends, and for a polygon, polyline or curve every
+    point of its drawing (LibreOffice writes their turn into the points).  exact_arrows: {(part, id):
+    (x, y, w, h)} of lines that are now drawn exactly as Impress draws them, heads included
+    (fix_arrowheads): every point of such a drawing is measured against the points Impress draws (the
+    box it had only where Impress's drawing cannot be read).  drawn: {id(ODP element): how Impress draws it}
+    (odp_drawn_items): a polygon, polyline or curve is measured against the points Impress draws -
+    its stored size can be one 0.01 mm step smaller than what Impress makes of it."""
     lifted = lifted or {}
     exact_arrows = exact_arrows or {}
+    drawn = drawn or {}
     n = n_ok = 0
     worst = 0.0
     bad = []
     skipped = 0
+    tol = GEOM_TOLERANCE_EMU + 0.5                 # + half an EMU: values are written as whole EMU
     for si, pairs in enumerate(pairs_by_slide):
         for o, p in pairs:
             if o["kind"] in ("group", "connector", "3d"):
                 continue
             og, pg = o["geom"], p["geom"]
-            if not og or not pg:
+            if not og or not pg or p.get("turned_group"):
                 skipped += 1
                 continue
-            if (p["part"], p["id"]) in exact_arrows:
+            exact = (p["part"], p["id"]) in exact_arrows
+            if exact:
                 pg = tuple(exact_arrows[(p["part"], p["id"])]) + (pg[4],)
             lift = lifted.get((p["part"], p["id"]), 0)
             if lift:      # borderless box intentionally started higher; its text stays in place
                 og = (og[0], og[1] - lift, og[2], og[3] + lift, og[4])
             n += 1
-            d = max(abs(og[i] - pg[i]) for i in range(4))
-            if o["kind"] == "table":
-                d = max(abs(og[0] - pg[0]), abs(og[1] - pg[1]), abs(og[2] - pg[2]))  # rows size themselves
-            if o["kind"] == "math":
-                d = max(abs(og[0] - pg[0]), abs(og[1] - pg[1]))   # LibreOffice sizes formulas itself
+            how = ""
             dr = abs(((og[4] - pg[4]) + 180) % 360 - 180)
-            if o["kind"] == "line":
+            mh, mv, order = o.get("mirror") or (False, False, "local")
+            fh, fv = p.get("flip", (False, False))
+            if o["kind"] == "table":                 # rows size themselves
+                d = max(abs(og[0] - pg[0]), abs(og[1] - pg[1]), abs(og[2] - pg[2]))
+                d = d if dr <= 0.05 else max(d, tol + 1)
+            elif o["kind"] == "math":                # LibreOffice sizes formulas itself
+                d = max(abs(og[0] - pg[0]), abs(og[1] - pg[1]))
+                d = d if dr <= 0.05 else max(d, tol + 1)
+            elif exact:
+                # drawn from Impress's own drawing: every point of it against the points Impress draws
+                # (the box it had is only a stand-in: LibreOffice 6.4 gives a curve the box of its
+                # control points, which reaches beyond the curve)
+                item = drawn.get(id(o["el"]))
+                pp = pptx_drawing_points(p)
+                d = drawing_apart(item["paths"], pp) if item and item.get("paths") and pp else None
+                if d is not None:
+                    how = "its drawing is"
+                else:
+                    d = max(abs(og[i] - pg[i]) for i in range(4))
                 dr = 0.0
-            worst = max(worst, d)
-            if d <= GEOM_TOLERANCE_EMU and dr <= 0.05:
-                n_ok += 1
+            elif o["kind"] == "line":
+                oc, pc = placed_corners(og), placed_corners(pg, fh, fv)
+                ends_o, ends_p = (oc[0], oc[2]), (pc[0], pc[2])
+                el = o["el"]
+                ends = [length_emu(ga(el, "svg", k)) for k in ("x1", "y1", "x2", "y2")]
+                if None not in ends:
+                    ends_o = ((ends[0], ends[1]), (ends[2], ends[3]))
+
+                def apart(e1, e2):
+                    return max(max(abs(e1[k][0] - e2[k][0]), abs(e1[k][1] - e2[k][1])) for k in (0, 1))
+                d = min(apart(ends_o, ends_p), apart(ends_o, ends_p[::-1]))   # a line has no direction
+                dr = 0.0
+                how = "an end of the line is"
             else:
-                bad.append("slide %d '%s': off by %s%s" % (si + 1, o["name"] or p["name"] or o["kind"], mm(d),
-                                                         ", rotation off by %.2f deg" % dr if dr > 0.05 else ""))
-    msg = "geometry %d/%d elements within 0.1 mm of the ODP (largest deviation %s)" % (n_ok, n, mm(worst))
+                d = None
+                pp = pptx_drawing_points(p) if local(o["el"].tag) in ("polygon", "polyline", "path") else None
+                item = drawn.get(id(o["el"]))
+                if pp and item and item.get("paths") and not o.get("arrowheads"):
+                    d = drawing_apart(item["paths"], pp)
+                    how = "its outline is drawn"
+                if d is None and pp:
+                    po = odp_drawing_points(o["el"])
+                    if po:
+                        d = points_apart(po, pp)
+                        how = "its outline is drawn"
+                if d is None:
+                    oc = placed_corners(og, mh, mv, order)
+                    pc = placed_corners(pg, fh, fv, "local")
+                    d = max(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(oc, pc))
+                    if d > tol:
+                        # the same box, held the other way round?  (the corners as a set agree)
+                        loose = max(min(max(abs(a[0] - b[0]), abs(a[1] - b[1])) for b in pc) for a in oc)
+                        if loose <= tol:
+                            how = "turned or mirrored differently (Impress: %s; PPTX: %s)" % (
+                                _turn_words(og[4], mh, mv), _turn_words(pg[4], fh, fv))
+                dr = 0.0                             # turn and mirror are part of the measure above
+            worst = max(worst, d)
+            if d <= tol and dr <= 0.05:
+                n_ok += 1
+            elif how.startswith("turned"):
+                bad.append("slide %d %s: %s" % (si + 1, elem_label(o, p), how))
+            elif how:
+                bad.append("slide %d %s: %s up to %s away from where Impress has it" %
+                           (si + 1, elem_label(o, p), how, mm(d)))
+            else:
+                bad.append("slide %d %s: off by %s%s" % (si + 1, elem_label(o, p), mm(d),
+                                                       ", rotation off by %.2f deg" % dr if dr > 0.05 else ""))
+    msg = "geometry %d/%d elements within %s of the ODP (largest deviation %s)" % (
+        n_ok, n, mm(GEOM_TOLERANCE_EMU), mm(worst))
     rep.add("ok" if not bad else "fail", "CHECK 2", msg)
     for b in bad:
         rep.add("fail", "CHECK 2", b)
     if skipped:
-        rep.add("info", "CHECK 2", "%d element(s) without comparable geometry (connectors, skewed shapes) "
-                "were checked visually only" % skipped, quiet=True)
+        rep.add("info", "CHECK 2", "%d element(s) without comparable geometry (connectors, skewed shapes, "
+                "objects in a turned or mirrored group) were checked visually only" % skipped, quiet=True)
     return not bad
+
+
+def _turn_words(rot, mh, mv) -> str:
+    w = "turned %.0f deg" % (rot % 360.0) if abs(((rot + 180) % 360) - 180) > 0.05 else "not turned"
+    m = [x for x, on in (("left-right", mh), ("up-down", mv)) if on]
+    return w + (", mirrored " + " and ".join(m) if m else "")
 
 
 def _read_ppm(path):
@@ -8909,8 +9379,16 @@ def _page_objects(pptx: str):
                         xf = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"\s*/>\s*<a:ext cx="(\d+)" cy="(\d+)"', blk)
                         if xf:
                             x, y, w, h = (float(v) for v in xf.groups())
-                            objs.append((x / cx, y / cy, (x + w) / cx, (y + h) / cy,
-                                         unescape_xml(nm.group(1)) if nm else ""))
+                            label = unescape_xml(nm.group(1)) if nm else ""
+                            if label:
+                                label = "'%s'" % label
+                            else:           # unnamed: what it is and its first words, so it can be found
+                                words = " ".join(unescape_xml("".join(re.findall(r"<a:t>([^<]*)</a:t>", blk))).split())
+                                label = {"pic": "picture", "graphicFrame": "table/chart", "cxnSp": "connector",
+                                         "grpSp": "group"}.get(t.group(2), "text" if words else "shape")
+                                if words:
+                                    label += ' "%s"' % (words[:30] + ("..." if len(words) > 30 else ""))
+                            objs.append((x / cx, y / cy, (x + w) / cx, (y + h) / cy, label))
                 else:
                     if depth == 0:
                         pos = t.start()
@@ -9136,7 +9614,7 @@ def check_visual(lo: LibreOffice, odp: str, pptx: str, workdir: str, rep: Report
     for n, dist, xc, yc, k, names in moved:
         if n in [f[0] for f in flagged]:
             continue
-        what = ("'%s'" % names[0] + (" and %d other object(s)" % (len(names) - 1) if len(names) > 1 else "")
+        what = (names[0] + (" and %d other object(s)" % (len(names) - 1) if len(names) > 1 else "")
                 if names else "something")
         rep.add("warn", "CHECK 3", "slide %d: %s %s (%d small area(s), e.g. %.1f cm from the left and %.1f cm "
                 "from the top) - please look at this slide"
@@ -9273,7 +9751,11 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
                               for os_, ps_ in zip(oslides, pslides)}
                 para_colors = {ps_["part"]: layout_colors.get(os_["name"]) or {}
                                for os_, ps_ in zip(oslides, pslides)}
-                apply_layout_boxes(doc, oslides, layout_boxes, rep)
+                try:                       # the same boxes as LibreOffice saves them after laying them out
+                    relaid = odp_relaid_geoms(lo, odp_path, work, oslides)
+                except Exception:
+                    relaid = {}
+                apply_layout_boxes(doc, oslides, layout_boxes, rep, pairs, relaid)
             except Exception as ex:
                 rep.add("info", "Text boxes", "the laid-out size of auto-growing text boxes could not be read "
                         "(%s); their stored size was used" % first_line(ex), quiet=True)
@@ -9332,7 +9814,9 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         safe("Media", fix_media, pkg, doc, oslides, pairs, rep, work)
         safe("Animations", fix_animations, pkg, doc, oslides, pairs, rep)
         safe("Tables", fix_table_grid, pkg, pairs, rep)
-        safe("Geometry", fix_geometry, pkg, pairs, rep)
+        drawn_items = odp_drawn_items(oslides, layout_drawings)
+        safe("Geometry", fix_geometry, pkg, pairs, rep, drawn_items)
+        safe("Shapes", fix_drawn_outlines, pkg, pairs, rep, drawn_items)
         safe("Connector", fix_connectors, pkg, pairs, rep, lo.cmd, oslides, layout_routes)
         safe("Arrows", fix_arrowheads, pkg, doc, pairs, rep, oslides, layout_drawings)      # after the connectors are turned
         # Visual reference: everything except the table line model, which LibreOffice ignores
@@ -9362,7 +9846,8 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         pkg.gap_corr, pkg.lifted, pkg.cxn_drawn = gap_corr, lifted, cxn_drawn
         pslides, pairs = scan_and_pair()
         c1 = guarded("CHECK 1", check_content, doc, oslides, pkg, pslides, pairs, rep)
-        c2 = guarded("CHECK 2", check_geometry, pairs, rep, lifted, exact_arrows)
+        c2 = guarded("CHECK 2", check_geometry, pairs, rep, lifted, exact_arrows,
+                     odp_drawn_items(oslides, layout_drawings))
         if not opts.no_visual_check:
             visual_src, alt_src = tmp_out, None
             if tmp_out != raw:
