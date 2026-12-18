@@ -45,15 +45,18 @@ things around. Requirements, in priority order:
    the ODP — Impress's own drawing of every slide — for: the laid-out size of auto-growing text boxes
    (Impress recalculates them on load; the stored size can be stale), which custom shapes Impress
    actually draws, the route of every connector (`ConnectorShape` path), the ink box of every bullet
-   symbol (`BulletChar`), and where Impress breaks each paragraph into lines (`_svg_text_lines`:
-   non-space characters per line, keyed by the paragraph's text).
+   symbol (`BulletChar`), where Impress breaks each paragraph into lines (`_svg_text_lines`:
+   non-space characters per line, keyed by the paragraph's text), and the font size Impress draws each
+   piece of text at (`_svg_text_sizes`; shrunk text).
 3. Repairs, each wrapped in `safe(name, fn, …)` = snapshot → run → roll back on exception + warning.
+   The rollback also restores the notes repairs leave on `pkg` (gap_corr, lifted, autofit …) and takes
+   the failed repair's "ok" lines out of the report (v2.4).
    Order: Bullets(OpenSymbol) → Fonts → Bullets(finish) → Names → Slide size → Footers →
    Footers(props) → Tables(merged text) → Tables(cell anchor) → Tables(cell padding) → Paragraphs →
-   Text(letter spacing) → Text(line model) → Equations → Text boxes → Text wrap → Links →
-   Text(auto colour) → Autofit → Charts → Charts(styles) → Pictures → Pictures(tile fills) → Colours →
-   Shapes(mirrored) → Shapes(geometry) → Shapes(undrawn) → Shapes(preset outlines) →
-   Shapes(text area) → Images(linked) → Media → Animations → Tables(grid) → Geometry →
+   Text(letter spacing) → Autofit(shrunk text) → Text(line model) → Equations → Text boxes → Text wrap →
+   Links → Text(auto colour) → Autofit(note) → Charts → Charts(styles) → Pictures →
+   Pictures(tile fills) → Colours → Shapes(mirrored) → Shapes(geometry) → Shapes(undrawn) →
+   Shapes(preset outlines) → Shapes(text area) → Images(linked) → Media → Animations → Tables(grid) → Geometry →
    Shapes(drawn outlines) → Connector →
    Arrows → (snapshot for the visual check) → Tables(line model) → Package(content types).
 4. Integrity test (package reopens), publish final file (fallback to raw export if broken).
@@ -87,6 +90,26 @@ things around. Requirements, in priority order:
   (`drift`). Paragraphs without SVG line data keep the single-composition model.
 * **Letter spacing** (`fix_letter_spacing`): LibreOffice ≤ 24.x writes "no spacing" as `spc="-1"`
   (integer division) and PowerPoint adds it after every letter → written as Impress has it.
+* **Shrink text on overflow** (`fix_autofit`, v2.4; `_autofit_rows`, `_autofit_analysis`,
+  `_shrunk_line_split`): PowerPoint draws such text at the stored `fontScale` and does not shrink it
+  again on opening (only when the text is edited). LibreOffice's export writes a scale that is not what
+  Impress draws: 6.4 badly (deck1: 5 % = 1.4 pt where Impress draws 11.2 pt), 24.2/26.8 before Impress's
+  rounding to whole points (up to 4 %); 7.3 is right. The repair writes the scale of the size Impress draws
+  (SVG export), takes `lnSpcReduction` out, and the line model gets Impress's own rule for shrunk lines
+  (`pkg.autofit` → `_layout_paragraphs(af=…)`), from LibreOffice's source:
+  - 24.2 and newer (editeng impedit3.cxx; svdotext.cxx; 26.8: PowerPoint's steps 92.5/85/77.5 … % with
+    spacing 90/80 %): font = round_pt(round_pt(size) × scale); spacing scale s = 1 − lnSpcReduction;
+    single spacing: ascent min(asc, s·H), height s·H; P<100 %: P·s with the 80 % ascent rule; P>100 %:
+    height P·s·H, ascent asc − (H − P·s·H); fixed/at-least and paragraph gaps × s.
+  - 7.3 and older: one whole percentage (`fontScale` = percent × 1000, never `lnSpcReduction`); font
+    height int(int(size in 1/100 mm) × pct / 100); proportional spacing unscaled; fixed and gaps × pct.
+  - Which rule: a box with `lnSpcReduction` or a scale that is not a whole percent - anywhere in the same
+    export (`_autofit_newer_engine`; 24.2 writes a whole percent for 18/36/54/72 pt base fonts at
+    25/50/75 %) - means the newer engine. All four PPTX readers ignore the stored scale and shrink
+    again themselves, so no LibreOffice render can show this: CHECK 1 compares stored scale × size with
+    Impress's drawn size (0.05 pt). Measured (PowerPoint line model vs Impress's SVG baselines, worst
+    line): v2.3 −22.3 mm (6.4 deck1), +3.7 mm (7.3 seminar), −1.8 mm (24.2 rich2) → v2.4 ≤ 0.12 mm (the
+    whole-percent spacing over 7 lines).
 * **Slide size** (`fix_slide_size`): the export rounds 28 cm to 28.0017 cm → exact size from the ODP.
 * **Paragraph gaps**: Impress max(after, before), PowerPoint adds; first space-before ignored;
   ascent/descent split absorbed; deliberate changes recorded in `pkg.gap_corr` for CHECK 1.
@@ -274,9 +297,22 @@ things around. Requirements, in priority order:
 * Python 3.8 must keep working (`py64 -m py_compile conversion_ppt.py`); also test with numpy and
   fontTools absent (pure-Python diff path, no CFF conversion).
 
-## 4. Current status (v2.3)
+## 4. Current status (v2.4)
 
-Regression: 38 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.3.md`
+v2.4 (`docs/results_v2.4.md`): review of an alternative version the user received from another
+assistant (v2.2 + 393 / − 62 lines, labelled 2.3 but without the v2.3 fixes, CHECK 2 at 0.1 mm;
+pixel-exact "Result" check that fails every deck, text insets nudged by 0.01-0.03 mm to match
+LibreOffice's reader). Tested on all 38 decks × 4 versions: worse than v2.3 (all v2.2 false alarms and
+the auto-grow bug), but its one real catch (a shrink-on-overflow box 0.71 mm off) led to the
+autofit repair above. Taken over: CHECK 1 says which comparisons could not run, exit code 130 on Ctrl-C
+(and the report of an interrupted file says it is unfinished), options anywhere on the command line,
+report written whole or not at all. Not taken: pixel-exact pass/fail (s80: every word within 0.010 mm
+sideways and 0.050 mm up-down in the two PDFs, yet 15,027 of 1.54 million pixels differ at 150 dpi
+because glyph edges snap to whole pixels of 0.17 mm - it fails all 152 conversions), nudging text to
+LibreOffice's reader (moves PowerPoint away from Impress as often as towards it), refusing files with
+a lock file (v2.4 converts and warns that unsaved changes are not included).
+Regression: 38 decks × LibreOffice 6.4.7 / 7.3.7 / 24.2.7 / 26.8.2 — see `docs/results_v2.4.md` (v2.4:
+every check result as v2.3's, files changed only on slides with shrunk text) and `docs/results_v2.3.md`
 (v2.3: CHECK 2 at 0.01 mm measuring corners/points, turn and mirror; auto-growing boxes without a grow
 setting no longer shrunk to their stale size; 6.4 lines no longer 0.02 mm short; re-saved ODP as a
 third reading of laid-out boxes; unnamed objects named in the report; answers the report of the
@@ -312,12 +348,14 @@ Known items (report them honestly):
   exact (drawn as Impress draws them) unless the drawing could not be matched (then nearest size).
 * PowerPoint cannot run here: "looks the same" is proven against LibreOffice's PPTX reader, which
   follows PowerPoint's line model. Hyperlinks are always underlined in PowerPoint. "Shrink text on
-  overflow" is recomputed by each program. Equations reopen in Impress as pictures. SVG: PowerPoint
+  overflow": PowerPoint shows the stored scale (Impress's size since v2.4) until the text is edited,
+  then shrinks by its own steps; whether PowerPoint rounds a scaled size (e.g. 28 pt × 39.888 %) is
+  not known here. Equations reopen in Impress as pictures. SVG: PowerPoint
   2019/365 draw the vector; 2016 and older the stand-in PNG Impress stored (~64 DPI).
 
 ## 5. TODO (in order)
 
-1. Ask the user to run v2.3 on their real decks (the 46-slide deck of the v2.2 report, "STUDENT
+1. Ask the user to run v2.4 on their real decks (the 46-slide deck of the v2.2 report, "STUDENT
    SEMINAR.odp") and paste the reports, or share the .odp files; fix what they show. The v2.2 report had 19 text
    boxes 0.11-4.06 mm off and CHECK 3 warnings on many slides - matched by the v2.2 auto-grow bug
    in the test decks, not yet proven on the real file. Its info line "boxes with a visible
@@ -331,10 +369,16 @@ Known items (report them honestly):
    (red lines at Impress's baselines and under its bullets - settles the bullet position and the
    line model in real PowerPoint), `colours_lo73.odp` (automatic colours), `equations_lo73.odp`
    next to Impress's slide (settles where PowerPoint's Cambria Math lands vertically inside the
-   centred box), `arrows_lo73.odp`, and a few slides of the user's own deck.
+   centred box), `arrows_lo73.odp`, `deck1.odp` slide 5 (shrink-on-overflow box: the text must fill
+   the box as in Impress, not overflow or stay small), and a few slides of the user's own deck.
 3. CHECK 1: list indents for levels > 0; tile fills with absolute tile size or offsets are left as
    LibreOffice writes them (not compared).
 4. Optional: approximate LibreOffice physics effects with motion paths.
+5. Optional, line model: the per-line fit puts a paragraph's first baseline exactly and lets the
+   whole-percent error grow to its last line (24.2 deck1 slide 5: 75 % leaves +0.02 mm per line,
+   +0.12 mm at line 7). Centring that error would halve it; writing spcPct in 1/1000 % would make
+   PowerPoint exact, but LibreOffice and Impress read whole percents (CHECK 3 and reopening in Impress
+   would then differ). Changes every deck: needs the full four-version regression.
 
 ## 6. Ground rules for changes
 

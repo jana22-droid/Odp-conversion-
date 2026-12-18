@@ -73,9 +73,14 @@ The .pptx is written in every case.
   little lower in PowerPoint. Please look at one slide with bullets in PowerPoint.
 * LibreOffice's "physics" animations (fall, shoot …) have no PowerPoint equivalent. The report
   names them so you can choose another effect.
+* Text boxes with "Shrink text on overflow": PowerPoint shows such text at the size stored in the
+  file and does not shrink it again when it opens the file. The script stores the size Impress shows
+  it at (LibreOffice's own export can store a quite different size, with LibreOffice 6.4 even about
+  one eighth of it), with Impress's line spacing. Only when you edit that text in PowerPoint does
+  PowerPoint shrink it again by its own rule, which may come out a little different.
 * Equations become PowerPoint equations (PowerPoint's math font, Cambria Math), at the size Impress
   draws them and centred where Impress draws them. Cambria Math is shaped a little differently from
   Impress's formula fonts, so a formula can be slightly wider or narrower. If you open the .pptx in
   Impress again, equations show as pictures.
 
-Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.3.md`.
+Developer notes: `CLAUDE.md`. Test results: `docs/results_v2.4.md`.

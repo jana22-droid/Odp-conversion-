@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import copy
 import difflib
 import glob
 import html
@@ -80,7 +81,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from xml.sax.saxutils import escape as xml_escape
 
-__version__ = "2.3"
+__version__ = "2.4"
 
 # --------------------------------------------------------------------------- #
 #  Constants
@@ -2234,6 +2235,23 @@ def _line_split(ascent: float, height: float, prop: float, fixed: float | None =
     return ascent + (prop - 1.0) * height, height - ascent
 
 
+def _shrunk_line_split(ascent: float, height: float, prop: float, fixed=None, s: float = 1.0):
+    """(space above the baseline, space below it) of one line in a 'shrink text on overflow' box whose
+    line spacing Impress 24.2 and newer scale by s (editeng impedit3.cxx, ImpEditEngine::CreateLines):
+    single spacing cuts the ascent to s x the line height and makes the line s x as high; proportional
+    spacing below 100 % works as prop x s (with its 80 % ascent rule); above 100 % the line is prop x s
+    high and the difference comes off the ascent; `fixed` (pt) is already scaled."""
+    if fixed is not None:
+        return fixed - (height - ascent), height - ascent
+    if prop < 1.0:
+        return _line_split(ascent, height, prop * s)
+    if prop > 1.0:
+        a = ascent + (prop * s - 1.0) * height
+        return a, height * prop * s - a
+    a = min(ascent, height * s)
+    return a, height * s - a
+
+
 def _lines_of(p_xml: str, mets, lines_by_text):
     """The paragraph's runs line by line as Impress breaks them: [[(size, asc, desc, esc), ...], ...]
     (mets: the runs' metrics in the order of _para_runs), or None when the line breaks are unknown."""
@@ -2269,7 +2287,7 @@ def _lines_of(p_xml: str, mets, lines_by_text):
     return out if all(out) else None
 
 
-def _fit_line_spacing(per_line, P_imp: float, red: float, newp0: float):
+def _fit_line_spacing(per_line, P_imp: float, red: float, newp0: float, imp_split=None):
     """Whole-percent PowerPoint line spacing for a paragraph whose lines (per_line, see _lines_of)
     differ: the one that keeps every line's baseline nearest to Impress's.  Returns (spacing, Impress
     (above, below), PowerPoint (above, below)) for the first line's top and the last line's bottom,
@@ -2278,7 +2296,7 @@ def _fit_line_spacing(per_line, P_imp: float, red: float, newp0: float):
     imp, ppt_m = [], []
     for mets in per_line:
         a, d = _line_metrics(mets)
-        imp.append(_line_split(a, a + d, P_imp))
+        imp.append(imp_split(a, a + d, P_imp, None) if imp_split else _line_split(a, a + d, P_imp))
         pa, pd = _line_metrics([(sz, 1.0, PPT_LINE - 1.0, esc) for sz, _, _, esc in mets])
         ppt_m.append((pa, pa + pd))
     best = None
@@ -2298,10 +2316,13 @@ def _fit_line_spacing(per_line, P_imp: float, red: float, newp0: float):
     return q, (imp[0][0], imp[-1][1]), (ppt[0][0], ppt[-1][1]), e
 
 
-def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
+def _layout_paragraphs(body: str, loc: FontLocator, st: dict, af=None):
     """Rewrite line spacing and paragraph gaps of one text body.
     Returns (new_body, first_d) where first_d (pt) is how much lower PowerPoint would put
-    the first line than Impress does."""
+    the first line than Impress does.  af: how Impress shrinks the text of a 'shrink text on overflow'
+    box (fix_autofit): {'size': nominal pt -> pt Impress draws, 'k': PowerPoint's fontScale, 'split':
+    Impress's (above, below) of a line, 'fixed': scale of a fixed line height, 'gap': scale of
+    paragraph gaps}."""
     if "<a14:m" in body or "<m:oMath" in body:
         return body, None
     if not re.search(r"<a:t>[^<]*\S[^<]*</a:t>", body):
@@ -2318,6 +2339,13 @@ def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
     na = re.search(r"<a:normAutofit\b[^>]*>", body)
     red = float(_attr(na.group(0), "lnSpcReduction") or 0) / 100000.0 if na else 0.0
     red = red if 0.0 <= red < 0.9 else 0.0
+    if af:                               # only as fix_autofit left the box (font scale it wrote, no reduction)
+        want_fs = int(round(af["k"] * 100000))
+        want_fs = str(max(1000, want_fs)) if want_fs < 100000 else None
+        if not na or _attr(na.group(0), "lnSpcReduction") or _attr(na.group(0), "fontScale") != want_fs:
+            af = None
+    if af:
+        red = 0.0                        # fix_autofit took it out: PowerPoint spaces the lines as written
     drift = [0.0] * len(paras)           # how far the last line ends up from Impress's (pt)
     for i, p_xml in enumerate(xmls):
         runs = _para_runs(p_xml)
@@ -2326,17 +2354,41 @@ def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
         P = int(spc.group(2)) / 100000.0 if spc and fixed is None else 1.0
         if not runs or not all(sz and tf for sz, tf, _ in runs):
             continue
-        mets = []
+        mets, pmets = [], []
         for sz, tf, esc in runs:
             mt = loc.metrics(tf)
             if mt is None:
                 st["unknown"].add(tf)
                 break
-            fa, fd = _impress_font_metrics(sz, mt[0], mt[1])
-            mets.append((sz, fa / sz, fd / sz, esc))
+            isz = af["size"](sz) if af else sz        # the size Impress draws (shrunk text)
+            fa, fd = _impress_font_metrics(isz, mt[0], mt[1])
+            mets.append((isz, fa / isz, fd / isz, esc))
+            pmets.append((sz * af["k"] if af else sz, 1.0, PPT_LINE - 1.0, esc))
         else:
             asc, desc = _line_metrics(mets)                       # Impress: real font metrics
-            pasc, pdesc = _line_metrics([(sz, 1.0, PPT_LINE - 1.0, esc) for sz, _, _, esc in mets])
+            pasc, pdesc = _line_metrics(pmets)
+            if af:
+                # shrunk text: Impress's own rule for its lines; PowerPoint gets the spacing written out
+                fixed_i = fixed * af["fixed"] if fixed is not None else None
+                imp = af["split"](asc, asc + desc, P, fixed_i)
+                newp = P
+                if fixed is None:
+                    newp = round((imp[0] + imp[1]) / (pasc + pdesc) * 100) / 100.0
+                ppt = _line_split(pasc, pasc + pdesc, newp, fixed_i)
+                per_line = _lines_of(p_xml, mets, st.get("lines")) if fixed is None else None
+                if per_line and len(per_line) > 1:
+                    newp, imp, ppt, drift[i] = _fit_line_spacing(per_line, P, 0.0, newp, af["split"])
+                    st["lined"] = st.get("lined", 0) + 1
+                if fixed is None and abs(newp - P) > 0.0005:
+                    changes[i]["lnSpc"] = '<a:lnSpc><a:spcPct val="%d"/></a:lnSpc>' % round(newp * 100000)
+                    st["par"] += 1
+                elif fixed is not None and abs(fixed_i - fixed) > 0.005:
+                    changes[i]["lnSpc"] = '<a:lnSpc><a:spcPts val="%d"/></a:lnSpc>' % round(fixed_i * 100)
+                    st["par"] += 1
+                info[i] = (imp, ppt)
+                if i == 0:
+                    first_d = ppt[0] - imp[0]
+                continue
             newp = P
             if fixed is None:
                 # whole percent: LibreOffice reads line spacing as an integer percentage
@@ -2364,10 +2416,12 @@ def _layout_paragraphs(body: str, loc: FontLocator, st: dict):
             continue                         # spacing given as a percentage: leave it alone
         if "spcAft" in changes[i - 1]:
             aft = changes[i - 1]["_aft"]
-        want = max(aft, bef)
+        want = max(aft, bef) * (af["gap"] if af else 1.0)     # shrunk text: Impress scales the gaps too
         if info[i - 1] and info[i]:
             corr = (info[i - 1][0][1] + info[i][0][0]) - (info[i - 1][1][1] + info[i][1][0]) - drift[i - 1]
             want += corr
+            st.setdefault("corr", {})[i] = max(want, 0.0) - max(aft, bef)
+        elif af:
             st.setdefault("corr", {})[i] = max(want, 0.0) - max(aft, bef)
         nb = want - aft
         if nb < 0:
@@ -2478,8 +2532,9 @@ def fix_text_layout(pkg: Package, loc: FontLocator, rep: Report, tables: bool = 
                 if sp0 < 0 or ("<p:ph" in head and not re.search(r'<p:ph\b[^>]*\btype="(?:dt|ftr|sldNum)"', head)):
                     return mb.group(0)
             st["corr"] = {}
-            body, first_d = _layout_paragraphs(mb.group(0), loc, st)
             ids = re.findall(r'<p:cNvPr\s+id="(\d+)"', s[:mb.start()])
+            af = getattr(pkg, "autofit", {}).get((part, int(ids[-1]))) if ids and not on_master else None
+            body, first_d = _layout_paragraphs(mb.group(0), loc, st, af)
             if st["corr"] and ids:            # deliberate gap changes, so CHECK 1 can expect them
                 corr_map = getattr(pkg, "gap_corr", None)
                 if corr_map is None:
@@ -2800,8 +2855,187 @@ def note_autofit(pkg: Package, rep: Report):
         if n:
             where.append("slide %d" % (i + 1) + (" (%d boxes)" % n if n > 1 else ""))
     if where:
-        rep.add("info", "Autofit", "'Shrink text on overflow' is active on %s: PowerPoint shows it at the size "
-                "LibreOffice computed and only recalculates if you edit that text" % ", ".join(where))
+        rep.add("info", "Autofit", "'Shrink text on overflow' is active on %s: PowerPoint shows the text at the "
+                "size stored in the file and only shrinks it by its own rule when you edit that text"
+                % ", ".join(where))
+
+
+def _round_pt(x: float) -> float:
+    return float(_half_up(x))
+
+
+def _autofit_rows(blk: str, sizes_by_text):
+    """For a shape with 'shrink text on overflow' (blk: its PPTX XML; sizes_by_text: {paragraph text:
+    [[(piece, EMU)] each time it is drawn]} from Impress's SVG export): (fontScale, lnSpcReduction as
+    written, [(nominal size, size Impress draws, characters) of each paragraph's main text], {nominal
+    size: characters}) or None.  Raised/lowered text is left out (drawn smaller on purpose)."""
+    na = re.search(r"<a:normAutofit\b[^>]*>", blk)
+    tb = re.search(r"<p:txBody>.*?</p:txBody>", blk, re.S)
+    if not na or not tb or not sizes_by_text:
+        return None
+    fs, red = _attr(na.group(0), "fontScale"), _attr(na.group(0), "lnSpcReduction")
+    try:
+        fs = int(fs) / 100000.0 if fs else 1.0
+        red = int(red) / 100000.0 if red else 0.0
+    except ValueError:
+        return None
+    if not 0.0 < fs <= 1.0 or not 0.0 <= red < 0.9:
+        return None
+    rows, weights = [], {}
+    for pm in re.finditer(r"<a:p>.*?</a:p>", tb.group(0), re.S):
+        p_xml = pm.group(0)
+        main = []
+        for m in _RPR_RE.finditer(p_xml):
+            if m.group(1) == "endParaRPr":
+                continue
+            tail = p_xml[m.end():]
+            stop = re.search(r"</a:(?:r|fld)>|<a:br\b", tail)
+            t = "".join(unescape_xml(x) for x in re.findall(r"<a:t>([^<]*)</a:t>", tail[:stop.start()] if stop else ""))
+            sz, base = _attr(m.group(2), "sz"), _attr(m.group(2), "baseline")
+            n = len("".join(t.split()))
+            if n and sz and (not base or base == "0"):
+                main.append((float(sz) / 100.0, n))
+        text = "".join("".join(unescape_xml(x) for x in re.findall(r"<a:t>([^<]*)</a:t>", p_xml)).split())
+        drawn = sizes_by_text.get(text) if text else None
+        if not main or not drawn or any(d != drawn[0] for d in drawn[1:]):
+            continue                 # not drawn, or the same text drawn at different sizes: unknown
+        nom = max(z for z, _n in main)
+        rows.append((nom, max(z for _t, z in drawn[0]) / 12700.0, sum(n for _z, n in main)))
+        for z, n in main:
+            weights[z] = weights.get(z, 0) + n
+    return (fs, red, rows, weights) if rows else None
+
+
+def _autofit_newer_engine(slide_xmls) -> bool:
+    """True when this export shows the text engine of LibreOffice 24.2 and newer: a shrunk box written with
+    a spacing reduction or a font scale that is not a whole percent.  6.4 and 7.3 write whole percents
+    (fScaleY * 1000) and never lnSpcReduction; 24.2 writes the scale of its 0.1 pt search and a 0, 10 or
+    20 % spacing reduction, 26.8 PowerPoint's steps with 10 or 20 % (oox drawingml.cxx, svdotext.cxx,
+    impedit3.cxx).  24.2 can still write a whole percent with no reduction (base font 18/36/54/72 pt at
+    25/50/75 %), so one telling box decides for all boxes of the export."""
+    for xml in slide_xmls:
+        for tag in re.findall(r"<a:normAutofit\b[^>]*>", xml):
+            fs, red = _attr(tag, "fontScale"), _attr(tag, "lnSpcReduction")
+            try:
+                if (red and int(red) > 0) or (fs and int(fs) % 1000 != 0):
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
+def _autofit_analysis(blk: str, sizes_by_text, newer_engine: bool = False):
+    """How Impress shrinks the text of one 'shrink text on overflow' shape, from what LibreOffice wrote
+    and what Impress draws (see _autofit_rows) -> None if that cannot be told, else {'n': nominal size
+    (pt) of its main text, 'd': the size Impress draws it at, 'k': the fontScale that makes PowerPoint
+    draw it so, 'mismatch': pt the other sizes then differ by, 'fs'/'red': as LibreOffice wrote them,
+    and 'size', 'split', 'fixed', 'gap' for the line model (_layout_paragraphs)}.
+    Impress 24.2 and newer (editeng impedit3.cxx) round a shrunk font to whole points and scale line
+    heights and paragraph gaps by a separate spacing scale, which the export writes as lnSpcReduction;
+    older versions stretch font sizes and gaps by one percentage.  newer_engine: see _autofit_newer_engine."""
+    got = _autofit_rows(blk, sizes_by_text)
+    if not got:
+        return None
+    fs, red, rows, weights = got
+    tol = 0.04                       # pt: the SVG export counts in 1/100 mm (0.028 pt)
+
+    def fits(fn, t=tol):
+        return all(abs(fn(nom) - dr) <= t for nom, dr, _c in rows)
+
+    newer = red > 0 or round(fs * 100000) % 1000 != 0 or (newer_engine and fs < 1.0)
+    if newer or (fs < 1.0 and not fits(lambda n: n * fs) and fits(lambda n: _round_pt(_round_pt(n) * fs))):
+        if fs < 1.0:
+            def size(n, fs=fs):
+                return _round_pt(_round_pt(n) * fs)
+        else:
+            def size(n):
+                return n
+        if not fits(size):
+            return None
+        s_ = 1.0 - red
+
+        def split(a, h, prop, fixed, s_=s_):
+            return _shrunk_line_split(a, h, prop, fixed, s_)
+        fixed_k = gap_k = s_
+    else:
+        # 7.3 and older stretch by a whole percentage in integer 1/100 mm (editeng impedit3.cxx:
+        # height * nStretchY / 100, the height itself cut to whole 1/100 mm); the SVG export rounds
+        if fits(lambda n: n * fs):
+            k = fs
+        else:                        # what LibreOffice wrote is not what Impress draws (6.4): measure
+            k = sum(dr / nom * c for nom, dr, c in rows) / float(sum(c for _n, _d, c in rows))
+        pct = int(round(k * 100))
+        if pct >= 100:               # not shrunk: the text engine leaves sizes and gaps alone
+            if fs >= 1.0:
+                return None          # nothing to change
+
+            def size(n):
+                return n
+        else:
+            def size(n, pct=pct):
+                return int(int(n * 2540.0 / 72.0) * pct / 100) * 72.0 / 2540.0
+        if pct <= 0 or not fits(size):
+            return None
+
+        def split(a, h, prop, fixed):
+            return _line_split(a, h, prop, fixed)
+        fixed_k = gap_k = min(pct, 100) / 100.0
+    n_main = max(weights.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    d_main = size(n_main)
+    kp = d_main / n_main
+    mismatch = max(abs(n * kp - size(n)) for n in weights)
+    return {"n": n_main, "d": d_main, "k": kp, "mismatch": mismatch, "fs": fs, "red": red,
+            "size": size, "split": split, "fixed": fixed_k, "gap": gap_k}
+
+
+def fix_autofit(pkg: Package, pairs_by_slide, para_sizes, rep: Report):
+    """'Shrink text on overflow': PowerPoint does not shrink text when it opens a file - it draws it at the
+    stored fontScale until the text is edited - and LibreOffice's export writes Impress's scale wrongly
+    (6.4: 5 % where Impress draws 40 %) or before Impress's rounding to whole points (24.2 and newer).
+    The scale Impress draws (SVG export) is written; lnSpcReduction is taken out (how PowerPoint applies it
+    to paragraph gaps is not defined) and the line model (fix_text_layout) writes the spacing Impress
+    gives the shrunk lines (pkg.autofit)."""
+    info, fixed_boxes, mixed, new_xml = {}, [], [], {}
+    newer_engine = _autofit_newer_engine(pkg.text(part) for part in pkg.slide_parts())
+    for si, pairs in enumerate(pairs_by_slide):
+        for o, p in pairs:
+            if p["tag"] != "sp":
+                continue
+            part = p["part"]
+            xml = new_xml.get(part) or pkg.text(part)
+            span = shape_span(xml, p["id"], "sp")
+            if not span:
+                continue
+            blk = xml[span[0]:span[1]]
+            a = _autofit_analysis(blk, (para_sizes or {}).get(part), newer_engine)
+            if not a:
+                continue
+            na = re.search(r"<a:normAutofit\b[^>]*>", blk)
+            tag = na.group(0)
+            new = re.sub(r'\s(?:fontScale|lnSpcReduction)="[^"]*"', "", tag)
+            kv = int(round(a["k"] * 100000))
+            if kv < 100000:
+                new = new.replace("<a:normAutofit", '<a:normAutofit fontScale="%d"' % max(1000, kv), 1)
+            if new != tag:
+                blk = blk[:na.start()] + new + blk[na.end():]
+                new_xml[part] = xml[:span[0]] + blk + xml[span[1]:]
+            info[(part, p["id"])] = a
+            if abs(a["n"] * a["fs"] - a["d"]) > 0.05:
+                fixed_boxes.append("slide %d %s %.1f pt (LibreOffice wrote %.1f pt)"
+                                   % (si + 1, elem_label(o, p), a["d"], a["n"] * a["fs"]))
+            if a["mismatch"] > 0.25:
+                mixed.append("slide %d %s" % (si + 1, elem_label(o, p)))
+    for part, xml in new_xml.items():
+        pkg.set_text(part, xml)
+    pkg.autofit = info
+    if fixed_boxes:
+        rep.add("ok", "Autofit", "the text of %d 'Shrink text on overflow' box(es) is now stored at the size "
+                "Impress shows it (PowerPoint draws the stored size and does not shrink text when it opens a "
+                "file): %s" % (len(fixed_boxes), "; ".join(fixed_boxes)))
+    if mixed:
+        rep.add("info", "Autofit", "%s: text in several sizes - Impress rounds each shrunk size to whole points, "
+                "PowerPoint scales them all by one factor, so the smaller or larger text may be a fraction of a "
+                "point different" % ", ".join(mixed))
 
 
 def fix_autogrow(pkg: Package, doc: OdpDoc, pairs_by_slide, rep: Report):
@@ -2851,7 +3085,8 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
     {'stroke': [SVG path of the line, shortened under its arrowheads], 'heads': [SVG path of each
     arrowhead], 'color': (r, g, b) of the line, 'head_colors': [(r, g, b)], 'other': True if anything
     else is drawn, 'paths': [every SVG path drawn for it, fill and shadow included]}]}}, {page name: [((x, y, w, h) EMU, size EMU of the main text or None) of each
-    embedded object (formula, chart ...), in drawing order]}).
+    embedded object (formula, chart ...), in drawing order]}, {page name: {paragraph text without white
+    space: [[(piece of it, font size in EMU Impress draws it at)] for each time the text is drawn]}}).
     Read from LibreOffice's SVG export, which formats the text first.  Needed because an
     auto-growing text box is stored with the size it had when the file was last saved (files
     written by scripts or opened with other fonts), while Impress recalculates it on opening."""
@@ -2860,13 +3095,13 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
         s = fh.read()
     root = re.search(r"<svg\b[^>]*>", s)
     if not root:
-        return {}, {}, {}, {}, {}, {}, {}, {}
+        return {}, {}, {}, {}, {}, {}, {}, {}, {}
     vb = re.search(r'viewBox="\s*(-?[\d.]+)[\s,]+(-?[\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)\s*"', root.group(0))
     if not vb or float(vb.group(3)) <= 0:
-        return {}, {}, {}, {}, {}, {}, {}, {}
+        return {}, {}, {}, {}, {}, {}, {}, {}, {}
     unit = 360.0                                   # the SVG counts in 1/100 mm: the view box is the slide
     if slide_w and abs(float(vb.group(3)) * unit - slide_w) > 3600:
-        return {}, {}, {}, {}, {}, {}, {}, {}
+        return {}, {}, {}, {}, {}, {}, {}, {}, {}
     marks = []
     for m in re.finditer(r'<g\b[^>]*\bclass="Page"[^>]*>', s):
         nm = re.search(r'\booo:name="([^"]*)"', m.group(0))
@@ -2876,6 +3111,7 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
     num = r'"(-?[\d.]+)"'
     box_re = re.compile(r'<rect class="BoundingBox"[^>]*?\sx=%s\s+y=%s\s+width=%s\s+height=%s' % (num, num, num, num))
     out, custom, routes, bullets, lines, colors, drawings, formulas = {}, {}, {}, {}, {}, {}, {}, {}
+    sizes = {}
     # bullet symbols: one glyph outline per character (font units, y up), placed by translate + scale
     glyph_box = {}
     for m in re.finditer(r'<g id="bullet-char-template-(\d+)"\s+transform="scale\(([-\d.eE]+),\s*([-\d.eE]+)\)"'
@@ -2976,7 +3212,11 @@ def odp_layout_boxes(lo, odp_path: str, workdir: str, slide_w=None):
         for text, pieces in _svg_text_colors(s[a:b]):
             by_text.setdefault(text, []).append(pieces)
         colors[name] = by_text
-    return out, custom, routes, bullets, lines, colors, drawings, formulas
+        by_text = {}
+        for text, pieces in _svg_text_sizes(s[a:b]):
+            by_text.setdefault(text, []).append(pieces)
+        sizes[name] = by_text
+    return out, custom, routes, bullets, lines, colors, drawings, formulas, sizes
 
 
 _SVG_TOK = re.compile(r"<tspan\b([^>]*?)(/?)>|</tspan>|<text\b[^>]*>|</text>|([^<]+)|<[^>]*>")
@@ -3079,6 +3319,45 @@ def _svg_text_colors(seg: str):
             t = "".join(unescape_xml(m.group(3)).split())
             if t:
                 para["parts"].append((t, stack[-1]))
+    close_para(para)
+    return out
+
+
+def _svg_text_sizes(seg: str):
+    """[(text without white space, [(piece without white space, font size in EMU)])] for every paragraph
+    of the text LibreOffice's SVG export draws in seg: the size Impress draws each piece of text at
+    (for 'shrink text on overflow' boxes: after Impress has shrunk it)."""
+    out, para, stack = [], None, []
+
+    def close_para(pr):
+        if pr and pr["parts"]:
+            text = "".join(t for t, _z in pr["parts"])
+            if text:
+                out.append((text, pr["parts"]))
+
+    for m in _SVG_TOK.finditer(seg):
+        tok = m.group(0)
+        if tok.startswith("<tspan"):
+            attrs = m.group(1)
+            cls = re.search(r'\bclass="([^"]*)"', attrs)
+            if cls and cls.group(1) in ("TextParagraph", "ListItem"):
+                close_para(para)
+                fs = re.search(r'\bfont-size="([\d.]+)(?:px)?"', attrs)
+                para = {"parts": [], "size": float(fs.group(1)) * 360.0 if fs else None}
+            if not m.group(2):
+                fs = re.search(r'\bfont-size="([\d.]+)(?:px)?"', attrs)
+                stack.append(float(fs.group(1)) * 360.0 if fs else (stack[-1] if stack else None))
+        elif tok == "</tspan>":
+            if stack:
+                stack.pop()
+        elif tok.startswith("<text") or tok == "</text>":
+            close_para(para)
+            para, stack = None, []
+        elif m.group(3) is not None and para is not None:
+            t = "".join(unescape_xml(m.group(3)).split())
+            z = (stack[-1] if stack else None) or para["size"]
+            if t and z:
+                para["parts"].append((t, z))
     close_para(para)
     return out
 
@@ -8815,7 +9094,9 @@ def fix_slide_size(pkg: Package, doc: OdpDoc, rep: Report):
             "%.4f mm too %s)" % (w / 360000.0, h / 360000.0, abs(off), "large" if off > 0 else "small"), quiet=True)
 
 
-def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, rep: Report):
+def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, rep: Report, para_sizes=None):
+    """para_sizes: {slide part: paragraph text sizes as Impress draws them} (odp_layout_boxes), to check
+    the text size of 'shrink text on overflow' boxes."""
     problems, notes_w = [], []
     if len(oslides) != len(pslides):
         rep.add("fail", "CHECK 1", "slide count differs: ODP %d, PPTX %d" % (len(oslides), len(pslides)))
@@ -8835,6 +9116,8 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
     n_pfmt = n_pfmt_ok = 0
     n_img_exact = n_gif = n_gif_ok = 0
     n_bu = n_bu_ok = 0
+    n_af = n_af_ok = 0
+    unchecked = []                   # comparisons that could not run (an unusual file): said, not hidden
     lists = PptxListStyles(pkg)
     reencoded = 0
     for si, (os_, ps, pairs) in enumerate(zip(oslides, pslides, pairs_by_slide)):
@@ -8849,9 +9132,32 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
             k = o["kind"]
             try:
                 b_ok, b_n, b_probs = compare_bullets(doc, o, p, lists)
-            except Exception:
+            except Exception as ex:
                 b_ok = b_n = 0
                 b_probs = []
+                unchecked.append("the bullets of slide %d %s (%s)" % (si + 1, elem_label(o, p), first_line(ex)))
+            got = None
+            if p["tag"] == "sp" and para_sizes and para_sizes.get(p["part"]):
+                try:
+                    xml_ = pkg.text(p["part"])
+                    span_ = shape_span(xml_, p["id"], "sp")
+                    got = _autofit_rows(xml_[span_[0]:span_[1]], para_sizes[p["part"]]) if span_ else None
+                except Exception as ex:
+                    unchecked.append("the text size of slide %d %s (%s)" % (si + 1, elem_label(o, p), first_line(ex)))
+                if got:
+                    fs_, _red, rows_, weights_ = got
+                    n_main = max(weights_.items(), key=lambda kv: (kv[1], kv[0]))[0]
+                    off_ = max((abs(nom * fs_ - dr), nom * fs_, dr) for nom, dr, _c in rows_ if nom == n_main) \
+                        if any(nom == n_main for nom, _d, _c in rows_) else None
+                    if off_ is not None:
+                        n_af += 1
+                        if off_[0] > 0.05:
+                            problems.append("slide %d: %s has 'Shrink text on overflow': PowerPoint will show its "
+                                            "text at %.2f pt, Impress shows it at %.2f pt, so the text may take "
+                                            "more or less room there - look at this box once in PowerPoint"
+                                            % (si + 1, elem_label(o, p), off_[1], off_[2]))
+                        else:
+                            n_af_ok += 1
             n_bu += b_n
             n_bu_ok += b_ok
             problems += ["slide %d: %s" % (si + 1, x) for x in b_probs]
@@ -9005,25 +9311,34 @@ def check_content(doc: OdpDoc, oslides, pkg: Package, pslides, pairs_by_slide, r
         parts.append("%d/%d speaker notes" % (n_notes_ok, n_notes))
     if n_fx:
         parts.append("%d/%d animation effects identical" % (n_fx_p, n_fx))
+    if n_af:
+        parts.append("%d/%d text sizes in 'Shrink text on overflow' boxes" % (n_af_ok, n_af))
     try:
         f_ok, f_n, f_probs = compare_footers(doc, oslides, pkg)
-    except Exception:
+    except Exception as ex:
         f_ok = f_n = 0
         f_probs = []
+        unchecked.append("the footer fields (%s)" % first_line(ex))
     if f_n:
         parts.append("%d/%d footer fields" % (f_ok, f_n))
         problems.extend(f_probs)
     try:
         l_ok, l_n, l_probs = compare_links(doc, pkg, pairs_by_slide)
-    except Exception:
+    except Exception as ex:
         l_ok = l_n = 0
         l_probs = []
+        unchecked.append("the hyperlinks (%s)" % first_line(ex))
     if l_n:
         parts.append("%d/%d hyperlinks" % (l_ok, l_n))
         problems.extend(l_probs)
     if n_tr:
         parts.append("%d/%d slide transitions" % (n_tr_ok, n_tr))
+    if unchecked:
+        notes_w.append("could not be compared, so they are not counted above - look at them in PowerPoint: "
+                       + "; ".join(unchecked[:5]) + (" and %d more" % (len(unchecked) - 5) if len(unchecked) > 5 else ""))
     level = "ok" if not problems else "fail"
+    if level == "ok" and unchecked:
+        level = "warn"
     rep.add(level, "CHECK 1", "content  " + ", ".join(parts))
     for pr in problems:
         rep.add("fail", "CHECK 1", pr)
@@ -9688,6 +10003,11 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
             raise RuntimeError("this presentation is protected with a password, so it cannot be read without "
                                "Impress. Open it in Impress, choose File > Save As, untick 'Save with "
                                "password', save it, then retry.")
+        lock = os.path.join(os.path.dirname(os.path.abspath(src)), ".~lock." + os.path.basename(src) + "#")
+        if os.path.exists(lock):         # Impress has the file open: what is converted is the last save
+            rep.add("warn", "Source", "this file seems to be open in Impress (the lock file %s is next to it): "
+                    "changes not saved yet are not in the PPTX - save in Impress and convert again if needed "
+                    "(a lock file left behind after a crash means nothing)" % os.path.basename(lock))
         try:
             doc = OdpDoc(odp_path)
         except (zipfile.BadZipFile, KeyError, ET.ParseError) as ex:
@@ -9740,17 +10060,20 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
 
         pslides, pairs = scan_and_pair()
         layout_custom, layout_routes, layout_bullets, para_lines, para_colors = {}, {}, {}, {}, {}
-        layout_drawings, layout_formulas = {}, {}
+        layout_drawings, layout_formulas, para_sizes = {}, {}, {}
         if any(o["kind"] in ("text", "shape", "table", "line", "connector", "math") for sl in oslides
                for o in sl["elems"]):
             try:                           # sizes of auto-growing boxes as Impress shows them
                 sz = doc.slide_size()
                 layout_boxes, layout_custom, layout_routes, layout_bullets, layout_lines, layout_colors, \
-                    layout_drawings, layout_formulas = odp_layout_boxes(lo, odp_path, work, sz[0] if sz else None)
+                    layout_drawings, layout_formulas, layout_sizes = odp_layout_boxes(lo, odp_path, work,
+                                                                                      sz[0] if sz else None)
                 para_lines = {ps_["part"]: layout_lines.get(os_["name"]) or {}
                               for os_, ps_ in zip(oslides, pslides)}
                 para_colors = {ps_["part"]: layout_colors.get(os_["name"]) or {}
                                for os_, ps_ in zip(oslides, pslides)}
+                para_sizes = {ps_["part"]: layout_sizes.get(os_["name"]) or {}
+                              for os_, ps_ in zip(oslides, pslides)}
                 try:                       # the same boxes as LibreOffice saves them after laying them out
                     relaid = odp_relaid_geoms(lo, odp_path, work, oslides)
                 except Exception:
@@ -9768,8 +10091,18 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
                 odp_pdf = None
 
         def safe(label, fn, *args):
-            """Run one repair; if it fails on an unusual file, undo just that repair and carry on."""
+            """Run one repair; if it fails on an unusual file, undo just that repair and carry on.  The
+            notes repairs leave for later steps and the checks (pkg.gap_corr, pkg.autofit ...) are put back
+            too, so that nothing expects a change that was undone."""
             snap_parts, snap_order = dict(pkg.parts), list(pkg.order)
+            snap_rep = len(rep.lines)
+            snap_notes = {}
+            for k_, v_ in vars(pkg).items():
+                if k_ not in ("parts", "order"):
+                    try:
+                        snap_notes[k_] = copy.deepcopy(v_)
+                    except Exception:
+                        snap_notes[k_] = v_
             try:
                 fn(*args)
                 for name in pkg.order:
@@ -9777,8 +10110,15 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
                         ET.fromstring(pkg.parts[name])
             except Exception as ex:          # never lose the whole conversion over one repair
                 pkg.parts, pkg.order = snap_parts, snap_order
+                for k_ in [k_ for k_ in vars(pkg) if k_ not in ("parts", "order") and k_ not in snap_notes]:
+                    delattr(pkg, k_)
+                for k_, v_ in snap_notes.items():
+                    setattr(pkg, k_, v_)
+                done_ = [i_ for i_ in range(snap_rep, len(rep.lines)) if rep.lines[i_][0] == "ok"]
+                rep.lines = [ln_ for i_, ln_ in enumerate(rep.lines) if i_ not in done_]   # it was undone
                 rep.add("warn", label, "this repair was skipped because of an unexpected structure (%s); "
-                        "the rest of the conversion is unaffected" % first_line(ex))
+                        "the rest of the conversion is unaffected%s" % (first_line(ex), "; what it reported as "
+                        "done just above was undone" if done_ else ""))
                 rep.add("info", label, "details: " + _trace_tail(), quiet=True)
 
         safe("Bullets", fix_bullet_fonts, pkg, doc, pairs, rep, not opts.no_font_embedding, loc)
@@ -9793,6 +10133,7 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         safe("Tables", fix_cell_padding, pkg, doc, pairs, rep)
         safe("Paragraphs", fix_paragraph_props, pkg, doc, pairs, rep)
         safe("Text", fix_letter_spacing, pkg, doc, rep)
+        safe("Autofit", fix_autofit, pkg, pairs, para_sizes, rep)
         safe("Text", fix_text_layout, pkg, loc, rep, False, para_lines)
         safe("Equations", fix_math, pkg, doc, oslides, pairs, rep, odp_pdf, work, layout_formulas)
         safe("Text boxes", fix_autogrow, pkg, doc, pairs, rep)
@@ -9845,7 +10186,7 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         pkg = Package(tmp_out)
         pkg.gap_corr, pkg.lifted, pkg.cxn_drawn = gap_corr, lifted, cxn_drawn
         pslides, pairs = scan_and_pair()
-        c1 = guarded("CHECK 1", check_content, doc, oslides, pkg, pslides, pairs, rep)
+        c1 = guarded("CHECK 1", check_content, doc, oslides, pkg, pslides, pairs, rep, para_sizes)
         c2 = guarded("CHECK 2", check_geometry, pairs, rep, lifted, exact_arrows,
                      odp_drawn_items(oslides, layout_drawings))
         if not opts.no_visual_check:
@@ -9938,12 +10279,27 @@ def convert_one(src: str, dst: str, lo: LibreOffice, opts, loc: FontLocator) -> 
         rep.add("fail", "Error", first_line(ex))
         rep.add("info", "Error", "details: " + _trace_tail(), quiet=True)
         ok = False
+    except KeyboardInterrupt:
+        if wrote:
+            rep.add("fail", "Stopped", "the conversion was stopped (Ctrl-C) before it finished, so the PPTX next "
+                                       "to this report is unfinished (repairs and checks missing) - convert the "
+                                       "file again before using it")
+        else:
+            rep.add("fail", "Stopped", "the conversion was stopped (Ctrl-C) before a PPTX was written")
+        raise
     finally:
         report_path = os.path.splitext(dst)[0] + "_conversion_report.txt"
-        try:
-            with open(report_path, "w", encoding="utf-8") as fh:
+        tmp_report = report_path + ".part"
+        try:                         # written whole or not at all (a full disk leaves no half report)
+            with open(tmp_report, "w", encoding="utf-8") as fh:
                 fh.write(rep.text())
-        except OSError:
+            os.replace(tmp_report, report_path)
+        except OSError as ex:
+            print("   the report could not be written next to the PPTX (%s)" % first_line(ex))
+            try:
+                os.remove(tmp_report)
+            except OSError:
+                pass
             report_path = None
         if opts.keep_temp:
             print("   (working folder kept: %s)" % work)
@@ -10060,7 +10416,7 @@ def main(argv=None):
     ap.add_argument("--no-font-embedding", action="store_true", help="do not embed fonts in the PPTX")
     ap.add_argument("--keep-temp", action="store_true", help="keep the temporary working folder")
     ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
-    opts = ap.parse_args(argv)
+    opts = ap.parse_intermixed_args(argv)     # options may come before, between or after the paths
 
     print("conversion_ppt.py %s - ODP to PPTX without alignment drift" % __version__)
     cmd = find_soffice()
@@ -10077,6 +10433,7 @@ def main(argv=None):
         print("note: fontconfig (fc-list) not found - fonts cannot be located for embedding.")
     total = good = 0
     taken = set()
+    interrupted = False
     try:
         queue = list(opts.paths)
         while True:
@@ -10099,11 +10456,15 @@ def main(argv=None):
                 if convert_one(f, dst, lo, opts, loc):
                     good += 1
     except KeyboardInterrupt:
-        print("\nInterrupted.")
+        print("\nInterrupted - the presentation being converted was not finished (its report says so); "
+              "convert it again before using it.")
+        interrupted = True
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if total:
         print("\n%d of %d presentation(s) converted with all content and geometry checks passed." % (good, total))
+    if interrupted:
+        return 130                   # the usual exit code of a program stopped with Ctrl-C
     return 0 if total and good == total else 1
 
 
